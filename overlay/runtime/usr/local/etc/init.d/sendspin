@@ -1,0 +1,164 @@
+#!/bin/sh
+
+set -eu
+
+STATE_DIR="${SENDSPIN_STATE_DIR:-/etc/sysconfig/tcedir/sendspin}"
+CONFIG="$STATE_DIR/player.yaml"
+ENABLED_FILE="$STATE_DIR/enabled"
+DAEMON="${SENDSPIN_DAEMON:-/usr/local/bin/sendspin-player}"
+RUNNER="${SENDSPIN_RUNNER:-/usr/local/bin/pcp-sendspin-run}"
+PCP_CONFIG="${SENDSPIN_PCP_CONFIG:-/usr/local/etc/pcp/pcp.cfg}"
+SQUEEZELITE_PIDFILE="${SENDSPIN_SQUEEZELITE_PIDFILE:-/var/run/squeezelite.pid}"
+PIDFILE="${SENDSPIN_PIDFILE:-/var/run/sendspin-player.pid}"
+LOGFILE="${SENDSPIN_LOGFILE:-/var/log/sendspin-player.log}"
+START_STOP_DAEMON="${SENDSPIN_START_STOP_DAEMON:-start-stop-daemon}"
+RUN_AS="${SENDSPIN_RUN_AS-tc:staff}"
+START_WAIT="${SENDSPIN_START_WAIT:-1}"
+LOG_MAX_BYTES="${SENDSPIN_LOG_MAX_BYTES:-1048576}"
+CHOWN="${SENDSPIN_CHOWN:-chown}"
+
+export SENDSPIN_STATE_DIR="$STATE_DIR"
+export SENDSPIN_DAEMON="$DAEMON"
+export SENDSPIN_LOGFILE="$LOGFILE"
+
+fail() {
+    echo "sendspin: $*" >&2
+    exit 1
+}
+
+pidfile_running() {
+    checked_pidfile=$1
+    [ -s "$checked_pidfile" ] || return 1
+    pid=$(cat "$checked_pidfile" 2>/dev/null || true)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+pidfile_matches_executable() {
+    checked_pidfile=$1
+    expected_executable=$2
+    pidfile_running "$checked_pidfile" || return 1
+    pid=$(cat "$checked_pidfile" 2>/dev/null || true)
+    case "$pid" in *[!0-9]*|'') return 1 ;; esac
+    actual=$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)
+    expected=$(readlink -f "$expected_executable" 2>/dev/null || true)
+    [ -n "$actual" ] && [ "$actual" = "$expected" ]
+}
+
+is_running() {
+    pidfile_matches_executable "$PIDFILE" "$DAEMON"
+}
+
+squeezelite_enabled() {
+    [ -f "$PCP_CONFIG" ] || return 1
+    value=$(sed -n 's/^SQUEEZELITE=["'\'']*\([^"'\'']*\)["'\'']*$/\1/p' "$PCP_CONFIG" | sed -n '1p')
+    [ "$value" = yes ]
+}
+
+squeezelite_active() {
+    squeezelite_enabled || pidfile_running "$SQUEEZELITE_PIDFILE"
+}
+
+prepare_runtime_files() {
+    mkdir -p "$(dirname "$LOGFILE")"
+    if [ -f "$LOGFILE" ]; then
+        log_size=$(wc -c < "$LOGFILE" | tr -d ' ')
+        if [ "$log_size" -gt "$LOG_MAX_BYTES" ]; then
+            mv -f "$LOGFILE" "$LOGFILE.1"
+        fi
+    fi
+    : >> "$LOGFILE"
+    if [ -n "$RUN_AS" ]; then
+        "$CHOWN" "$RUN_AS" "$CONFIG" "$LOGFILE"
+    fi
+}
+
+launch_player() {
+    if [ -n "$RUN_AS" ]; then
+        "$START_STOP_DAEMON" --start --quiet -b -m -p "$PIDFILE" -c "$RUN_AS" \
+            --exec "$RUNNER" -- --config "$CONFIG"
+    else
+        "$START_STOP_DAEMON" --start --quiet -b -m -p "$PIDFILE" \
+            --exec "$RUNNER" -- --config "$CONFIG"
+    fi
+}
+
+start_player() {
+    [ -f "$ENABLED_FILE" ] || fail "Sendspin is disabled in the web interface"
+    [ -x "$DAEMON" ] || fail "Sendspin binary is missing or not executable: $DAEMON"
+    [ -x "$RUNNER" ] || fail "Sendspin runner is missing or not executable: $RUNNER"
+    [ -s "$CONFIG" ] || fail "Sendspin configuration is missing: $CONFIG"
+    if squeezelite_active; then
+        fail "Squeezelite is enabled or still running; disable/stop it before starting Sendspin so both do not claim ALSA"
+    fi
+    if is_running; then
+        echo "Sendspin is already running."
+        return 0
+    fi
+    rm -f "$PIDFILE"
+    prepare_runtime_files
+    echo "Starting Sendspin..."
+    launch_player
+    [ "$START_WAIT" = 0 ] || sleep "$START_WAIT"
+    if ! is_running; then
+        rm -f "$PIDFILE"
+        fail "Sendspin did not remain running; inspect $LOGFILE"
+    fi
+}
+
+stop_player() {
+    if ! is_running; then
+        rm -f "$PIDFILE"
+        echo "Sendspin is not running."
+        return 0
+    fi
+    echo "Stopping Sendspin..."
+    if ! "$START_STOP_DAEMON" --stop --quiet -s TERM -p "$PIDFILE" -x "$DAEMON"; then
+        fail "Sendspin did not stop; preserving $PIDFILE for diagnosis"
+    fi
+    wait_count=0
+    while is_running && [ "$wait_count" -lt 5 ]; do
+        sleep 1
+        wait_count=$((wait_count + 1))
+    done
+    if is_running; then
+        if ! "$START_STOP_DAEMON" --stop --quiet -s KILL -p "$PIDFILE" -x "$DAEMON"; then
+            fail "Sendspin ignored TERM and could not be killed; preserving $PIDFILE for diagnosis"
+        fi
+        sleep 1
+    fi
+    if is_running; then
+        fail "Sendspin is still running; preserving $PIDFILE for diagnosis"
+    fi
+    rm -f "$PIDFILE"
+}
+
+case "${1:-}" in
+    boot)
+        if [ ! -f "$ENABLED_FILE" ]; then
+            echo "Sendspin is disabled."
+            exit 0
+        fi
+        start_player
+        ;;
+    start)
+        start_player
+        ;;
+    stop)
+        stop_player
+        ;;
+    restart)
+        stop_player
+        start_player
+        ;;
+    status)
+        if is_running; then
+            echo "Sendspin is running. PID=$(cat "$PIDFILE")"
+            exit 0
+        fi
+        echo "Sendspin is not running."
+        exit 1
+        ;;
+    *)
+        fail "usage: $0 {boot|start|stop|restart|status}"
+        ;;
+esac

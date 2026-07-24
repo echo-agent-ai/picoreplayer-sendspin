@@ -1,0 +1,9 @@
+#!/bin/sh
+
+set -eu
+
+DAEMON="${SENDSPIN_DAEMON:-/usr/local/bin/sendspin-player}"
+LOGFILE="${SENDSPIN_LOGFILE:-/var/log/sendspin-player.log}"
+export LD_LIBRARY_PATH="/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+exec "$DAEMON" --daemon "$@" >> "$LOGFILE" 2>&1

@@ -1,0 +1,204 @@
+#!/bin/sh
+
+set -eu
+
+STATE_DIR="${SENDSPIN_STATE_DIR:-/etc/sysconfig/tcedir/sendspin}"
+CONFIG="$STATE_DIR/player.yaml"
+ENABLED_FILE="$STATE_DIR/enabled"
+if [ -n "${SENDSPIN_WEB_TOKEN_FILE:-}" ]; then
+    WEB_TOKEN_FILE=$SENDSPIN_WEB_TOKEN_FILE
+elif [ -n "${SENDSPIN_STATE_DIR:-}" ]; then
+    WEB_TOKEN_FILE="$STATE_DIR/web-token"
+else
+    WEB_TOKEN_FILE=/var/run/pcp-sendspin-web-token
+fi
+PLAYER="${SENDSPIN_PLAYER:-/usr/local/bin/sendspin-player}"
+VALIDATE_AS="${SENDSPIN_VALIDATE_AS-tc:staff}"
+START_STOP_DAEMON="${SENDSPIN_START_STOP_DAEMON:-start-stop-daemon}"
+CHOWN="${SENDSPIN_CHOWN:-chown}"
+
+fail() {
+    echo "pcp-sendspin-config: $*" >&2
+    exit 1
+}
+
+validate_text() {
+    label=$1
+    value=$2
+    max_length=$3
+    clean=$(printf '%s' "$value" | tr -d '\r\n')
+    [ "$clean" = "$value" ] || fail "$label must be a single line"
+    if printf '%s' "$value" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+        fail "$label must not contain control characters"
+    fi
+    length=$(printf '%s' "$value" | wc -c | tr -d ' ')
+    [ "$length" -le "$max_length" ] || fail "$label is longer than $max_length bytes"
+}
+
+validate_integer() {
+    label=$1
+    value=$2
+    minimum=$3
+    maximum=$4
+    printf '%s\n' "$value" | grep -Eq '^-?[0-9]+$' || fail "$label must be an integer"
+    [ "$value" -ge "$minimum" ] 2>/dev/null || fail "$label must be at least $minimum"
+    [ "$value" -le "$maximum" ] 2>/dev/null || fail "$label must be at most $maximum"
+}
+
+yaml_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+yaml_unescape() {
+    printf '%s' "$1" | sed 's/\\"/"/g; s/\\\\/\\/g'
+}
+
+validate_generated_config() {
+    candidate=$1
+    if [ -z "$VALIDATE_AS" ]; then
+        if validation_output=$("$PLAYER" --config "$candidate" --daemon --no-reconnect \
+            --server 127.0.0.1:1 2>&1); then
+            validation_status=0
+        else
+            validation_status=$?
+        fi
+    else
+        "$CHOWN" "$VALIDATE_AS" "$candidate"
+        validation_pid="$STATE_DIR/.validate.pid.$$"
+        rm -f "$validation_pid"
+        if validation_output=$("$START_STOP_DAEMON" --start --quiet -m -p "$validation_pid" -c "$VALIDATE_AS" \
+            --exec "$PLAYER" -- --config "$candidate" --daemon --no-reconnect --server 127.0.0.1:1 2>&1); then
+            validation_status=0
+        else
+            validation_status=$?
+        fi
+        rm -f "$validation_pid"
+    fi
+    case "$validation_output" in
+        *"Connecting to ws://127.0.0.1:1/sendspin"*|*"Connection failed:"*) return 0 ;;
+    esac
+    [ "$validation_status" -eq 0 ] || printf '%s\n' "$validation_output" >&2
+    return 1
+}
+
+web_token() {
+    mkdir -p "$(dirname "$WEB_TOKEN_FILE")"
+    if [ -s "$WEB_TOKEN_FILE" ]; then
+        token=$(cat "$WEB_TOKEN_FILE")
+        case "$token" in *[!0-9a-f]*|'') fail "stored web token is invalid" ;; esac
+        [ "${#token}" -eq 48 ] || fail "stored web token is invalid"
+        printf '%s\n' "$token"
+        return
+    fi
+    umask 077
+    temporary="$WEB_TOKEN_FILE.$$"
+    token=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+    [ "${#token}" -eq 48 ] || fail "could not generate web token"
+    printf '%s\n' "$token" > "$temporary"
+    if ! ln "$temporary" "$WEB_TOKEN_FILE" 2>/dev/null && [ ! -s "$WEB_TOKEN_FILE" ]; then
+        rm -f "$temporary"
+        fail "could not publish web token"
+    fi
+    rm -f "$temporary"
+    web_token
+}
+
+get_value() {
+    key=$1
+    if [ "$key" = "enabled" ]; then
+        [ -f "$ENABLED_FILE" ] && echo yes || echo no
+        return
+    fi
+    [ -f "$CONFIG" ] || return 0
+    case "$key" in
+        name|server|audio_device|preferred_codec|client_id)
+            encoded=$(sed -n 's/^'"$key"': "\(.*\)"$/\1/p' "$CONFIG" | sed -n '1p')
+            yaml_unescape "$encoded"
+            echo
+            ;;
+        buffer_ms|static_delay_ms|max_sample_rate|max_bit_depth)
+            sed -n 's/^'"$key"':[[:space:]]*//p' "$CONFIG" | sed -n '1p'
+            ;;
+        *) fail "unknown setting: $key" ;;
+    esac
+}
+
+set_values() {
+    [ "$#" -eq 9 ] || fail "set requires: enabled name server audio_device codec buffer_ms static_delay_ms max_sample_rate max_bit_depth"
+    enabled=$1
+    name=$2
+    server=$3
+    audio_device=$4
+    codec=$5
+    buffer_ms=$6
+    static_delay_ms=$7
+    max_sample_rate=$8
+    max_bit_depth=$9
+
+    case "$enabled" in yes|no) ;; *) fail "enabled must be yes or no" ;; esac
+    validate_text "name" "$name" 120
+    [ -n "$name" ] || fail "name must not be empty"
+    validate_text "server" "$server" 200
+    validate_text "audio device" "$audio_device" 240
+    case "$codec" in pcm|opus|flac) ;; *) fail "codec must be pcm, opus, or flac" ;; esac
+    validate_integer "buffer_ms" "$buffer_ms" 20 5000
+    validate_integer "static_delay_ms" "$static_delay_ms" -10000 10000
+    validate_integer "max_sample_rate" "$max_sample_rate" 0 768000
+    validate_integer "max_bit_depth" "$max_bit_depth" 0 64
+
+    client_id=""
+    if [ -f "$CONFIG" ]; then
+        client_id=$(sed -n 's/^client_id: "\([A-Za-z0-9:._-]*\)"$/\1/p' "$CONFIG" | sed -n '1p')
+    fi
+
+    mkdir -p "$STATE_DIR"
+    temporary="$STATE_DIR/.player.yaml.tmp.$$"
+    trap 'rm -f "$temporary"' EXIT HUP INT TERM
+    {
+        echo '# Managed by the piCorePlayer Sendspin web interface.'
+        printf 'name: "%s"\n' "$(yaml_escape "$name")"
+        [ -n "$client_id" ] && printf 'client_id: "%s"\n' "$client_id"
+        [ -n "$server" ] && printf 'server: "%s"\n' "$(yaml_escape "$server")"
+        [ -n "$audio_device" ] && printf 'audio_device: "%s"\n' "$(yaml_escape "$audio_device")"
+        printf 'preferred_codec: "%s"\n' "$codec"
+        printf 'buffer_ms: %s\n' "$buffer_ms"
+        printf 'static_delay_ms: %s\n' "$static_delay_ms"
+        printf 'max_sample_rate: %s\n' "$max_sample_rate"
+        printf 'max_bit_depth: %s\n' "$max_bit_depth"
+        echo 'daemon: true'
+    } > "$temporary"
+    chmod 600 "$temporary"
+    if [ "${SENDSPIN_SKIP_PLAYER_VALIDATION:-0}" != 1 ]; then
+        [ -x "$PLAYER" ] || fail "Sendspin binary is unavailable for configuration validation"
+        if ! validate_generated_config "$temporary"; then
+            fail "generated configuration was rejected by Sendspin"
+        fi
+    fi
+    mv -f "$temporary" "$CONFIG"
+    trap - EXIT HUP INT TERM
+
+    if [ "$enabled" = yes ]; then
+        : > "$ENABLED_FILE"
+    else
+        rm -f "$ENABLED_FILE"
+    fi
+    echo "Sendspin configuration saved."
+}
+
+case "${1:-}" in
+    set)
+        shift
+        set_values "$@"
+        ;;
+    get)
+        [ "$#" -eq 2 ] || fail "get requires one setting name"
+        get_value "$2"
+        ;;
+    web-token)
+        [ "$#" -eq 1 ] || fail "web-token takes no arguments"
+        web_token
+        ;;
+    *)
+        fail "usage: $0 get SETTING | web-token | set ENABLED NAME SERVER AUDIO_DEVICE CODEC BUFFER_MS STATIC_DELAY_MS MAX_SAMPLE_RATE MAX_BIT_DEPTH"
+        ;;
+esac
