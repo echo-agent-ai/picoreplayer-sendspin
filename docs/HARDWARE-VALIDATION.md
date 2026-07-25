@@ -1,31 +1,32 @@
 # Hardware validation
 
-No real-device results have been recorded yet.
+Initial Raspberry Pi 4B boot and networking results were recorded on 2026-07-25. Audio validation is blocked by a faulty HAT.
 
 ## Test identity
 
-- Image build manifest:
-- Output SHA-256:
-- piCorePlayer version:
-- Sendspin version:
-- Raspberry Pi model: Raspberry Pi 5 (target; result pending)
-- DAC/HAT/USB device: IQaudio DAC Pro with IQaudio XLR Board (target; result pending)
+- Image build manifest: `piCorePlayer11.1.0-sendspin-v0.1.1-arm64.manifest.json` (original build)
+- Output SHA-256: `c934674ffb0777cad28bfafbb32f7ad36b035b746aecc68d321d4849f513279d`
+- piCorePlayer version: 11.1.0 64-bit
+- Sendspin version: v0.1.1
+- Raspberry Pi model: Raspberry Pi 4 Model B
+- DAC/HAT/USB device: attached HAT appears faulty; exact audio validation pending replacement
 - Music Assistant version:
-- Network type:
-- Date/tester:
+- Network type: Wifi
+- Date/tester: 2026-07-25 / Arthur
 
 ## Installation and rollback
 
 - [ ] Official pCP image retained for rollback.
 - [ ] Generated image hash matches `SHA256SUMS`.
-- [ ] Image flashes and boots without filesystem repair.
-- [ ] pCP web UI is reachable.
+- [x] Image flashes and boots.
+- [x] pCP web UI is reachable over Wifi.
 - [ ] Existing pCP audio-card configuration works.
-- [ ] pCP detects and configures the HAT as IQaudio DAC Pro on Raspberry Pi 5.
+- [ ] pCP detects and configures the replacement HAT on Raspberry Pi 4B.
 
 ## Web configuration
 
-- [ ] Sendspin tab renders without shell/CGI errors.
+- [ ] Sendspin tab appears in navigation. The original artifact loaded `sendspin.cgi`, but its duplicate `pcp-functions` payload lost Tiny Core's parallel TCZ-link race; direct `/cgi-bin/sendspin.cgi` access worked. Source fixed; corrected image needs hardware confirmation.
+- [x] Sendspin settings page renders through its direct CGI URL without a shell/CGI error.
 - [ ] Existing pCP navigation and pages still work.
 - [ ] Invalid numeric, enum, and multiline inputs are rejected.
 - [ ] Saving preserves the generated `client_id`.
@@ -71,3 +72,12 @@ No real-device results have been recorded yet.
 The XLR Board is the DAC Pro's balanced-output daughter board, not a separate ALSA device. Select and validate the IQaudio DAC Pro in pCP/ALSA, then test the physical XLR outputs separately.
 
 Record commands, logs, timing measurements, failures, and fixes here. Do not mark a box from assumption or QEMU-only evidence.
+
+### 2026-07-25 initial boot
+
+- The generated image booted on a Raspberry Pi 4B.
+- Wifi connected and the pCP web interface was reachable.
+- Both Sendspin extensions appeared to load and the settings CGI worked by direct URL.
+- The Sendspin navigation tab was absent. Inspection of pCP 11.1.0's exact Tiny Core 16 `tce-bootload` showed that extension payloads are linked concurrently, making duplicate-path replacement of stock `pcp-functions` nondeterministic. The corrected extension stages the patched file at a unique path and activates it from `tce.installed` after payload linking.
+- Pressing **Start** while the page's **Enable Sendspin after boot** checkbox remained unsaved correctly returned `Sendspin is disabled in the web interface`; enablement requires checking the box and pressing **Save** first.
+- Audio testing stopped because the attached HAT appears faulty; this is not currently attributed to the image.

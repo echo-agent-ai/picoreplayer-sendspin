@@ -1,0 +1,28 @@
+#!/bin/sh
+
+# Tiny Core adds extensions to the live filesystem in parallel. Install the
+# patched navigation only after every extension payload has been linked, so
+# the stock web extension cannot win a duplicate-path race.
+set -eu
+
+SOURCE="${PCP_SENDSPIN_NAV_SOURCE:-/usr/local/share/pcp-sendspin/pcp-functions}"
+TARGET="${PCP_SENDSPIN_NAV_TARGET:-/var/www/cgi-bin/pcp-functions}"
+TARGET_DIR=${TARGET%/*}
+TEMPORARY="$TARGET_DIR/.pcp-functions.sendspin.$$"
+
+[ -r "$SOURCE" ] || {
+    echo "pcp-sendspin-www: patched navigation is missing: $SOURCE" >&2
+    exit 1
+}
+[ -d "$TARGET_DIR" ] || {
+    echo "pcp-sendspin-www: navigation directory is missing: $TARGET_DIR" >&2
+    exit 1
+}
+
+cleanup() {
+    rm -f "$TEMPORARY"
+}
+trap cleanup EXIT HUP INT TERM
+ln -s "$SOURCE" "$TEMPORARY"
+mv -f "$TEMPORARY" "$TARGET"
+trap - EXIT HUP INT TERM

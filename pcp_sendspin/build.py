@@ -403,6 +403,19 @@ def create_default_config(config_tool: Path, state_dir: Path) -> Path:
     return state_dir / "player.yaml"
 
 
+def prepare_www_overlay(stock_functions: Path, destination: Path) -> None:
+    """Build a web overlay whose navigation replacement is installed after TCZ loading."""
+
+    shutil.copytree(WWW_OVERLAY, destination)
+    patched_functions = destination / "usr/local/share/pcp-sendspin/pcp-functions"
+    patched_functions.parent.mkdir(parents=True, exist_ok=True)
+    patched_functions.write_text(patch_navigation(stock_functions.read_text()))
+    patched_functions.chmod(stock_functions.stat().st_mode & 0o777)
+    installer = destination / "usr/local/tce.installed/pcp-sendspin-www"
+    if not installer.is_file() or not installer.stat().st_mode & 0o111:
+        raise BuildError("web overlay navigation installer is missing or not executable")
+
+
 def build_image(
     profile: ReleaseProfile,
     image_archive: Path,
@@ -467,10 +480,7 @@ def build_image(
         if not stock_functions.is_file():
             raise BuildError("stock web extension does not contain pcp-functions")
         www_tree = work / "www-tree"
-        shutil.copytree(WWW_OVERLAY, www_tree)
-        patched_functions = www_tree / "var/www/cgi-bin/pcp-functions"
-        patched_functions.write_text(patch_navigation(stock_functions.read_text()))
-        patched_functions.chmod(stock_functions.stat().st_mode & 0o777)
+        prepare_www_overlay(stock_functions, www_tree)
         www_tcz = work / "generated/pcp-sendspin-www.tcz"
         build_squashfs(www_tree, www_tcz)
 

@@ -2,6 +2,7 @@ import io
 import lzma
 import os
 from pathlib import Path
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ from pcp_sendspin.build import (
     debugfs_quote,
     debugfs_replace,
     patch_onboot,
+    prepare_www_overlay,
     rewrite_tar_member,
     sha256_file,
     verify_sha256,
@@ -91,6 +93,48 @@ class OnbootPatchTests(unittest.TestCase):
                 "pcp-11.1.0-www.tcz",
             )
 
+
+class WebOverlayTests(unittest.TestCase):
+    STOCK_FUNCTIONS = """function pcp_navigation() {
+\tlocal NAV=\"nav6\"
+\tlocal TAB_STYLE_SQUEEZELITE=\"$NAV\"
+\tcase \"$SCRIPT_NAME\" in
+\t\tsqueezelite.cgi) local TAB_STYLE_SQUEEZELITE=\"${NAV}a\" ;;
+\tesac
+\techo '<a class=\"'$TAB_STYLE_SQUEEZELITE'\" href=\"squeezelite.cgi\">Squeezelite Settings</a>'
+}
+"""
+
+    def test_navigation_is_installed_after_parallel_extension_loading(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stock = root / "stock-pcp-functions"
+            stock.write_text(self.STOCK_FUNCTIONS)
+            stock.chmod(0o755)
+            tree = root / "www-tree"
+
+            prepare_www_overlay(stock, tree)
+
+            conflicting_path = tree / "var/www/cgi-bin/pcp-functions"
+            staged_navigation = tree / "usr/local/share/pcp-sendspin/pcp-functions"
+            installer = tree / "usr/local/tce.installed/pcp-sendspin-www"
+            self.assertFalse(conflicting_path.exists())
+            self.assertIn('href="sendspin.cgi"', staged_navigation.read_text())
+            self.assertTrue(installer.stat().st_mode & 0o111)
+
+            live_navigation = root / "live/pcp-functions"
+            live_navigation.parent.mkdir()
+            live_navigation.write_text("stock navigation\n")
+            env = {
+                **os.environ,
+                "PCP_SENDSPIN_NAV_SOURCE": str(staged_navigation),
+                "PCP_SENDSPIN_NAV_TARGET": str(live_navigation),
+            }
+            subprocess.run([installer], env=env, check=True)
+
+            self.assertTrue(live_navigation.is_symlink())
+            self.assertEqual(live_navigation.resolve(), staged_navigation.resolve())
+            self.assertIn('href="sendspin.cgi"', live_navigation.read_text())
 
 class TarRewriteTests(unittest.TestCase):
     def test_rewrites_one_member_and_preserves_metadata(self):

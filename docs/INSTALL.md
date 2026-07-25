@@ -22,7 +22,7 @@
    ```
 
 3. Flash a spare microSD card. Do not overwrite the known-good card.
-4. Boot the Raspberry Pi 5 and open the pCP web UI.
+4. Boot the Raspberry Pi 4B and open the pCP web UI.
 5. Configure the audio card as **IQaudio DAC Pro** (the exact pCP label may include DAC+/Pro). The IQaudio XLR Board is not a separate ALSA device.
 6. Disable Squeezelite, then reboot once to confirm the normal pCP configuration is stable.
 7. Open **Sendspin**, list audio devices, and select the IQaudio device explicitly if the empty/default choice does not use it.

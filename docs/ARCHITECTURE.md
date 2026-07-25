@@ -72,10 +72,11 @@ Contains:
 
 ```text
 /var/www/cgi-bin/sendspin.cgi
-/var/www/cgi-bin/pcp-functions   # exact upstream file plus one navigation patch
+/usr/local/share/pcp-sendspin/pcp-functions   # exact upstream file plus one navigation patch
+/usr/local/tce.installed/pcp-sendspin-www     # deterministic live-navigation installer
 ```
 
-The pCP navigation is hardcoded. The builder extracts `pcp-functions` from the exact stock web extension, applies a narrow patch that adds one Sendspin tab, and refuses to continue if the expected original block is absent or appears more than once. This coupling is explicit and tested.
+The pCP navigation is hardcoded. The builder extracts `pcp-functions` from the exact stock web extension, applies a narrow patch that adds one Sendspin tab, and refuses to continue if the expected original block is absent or appears more than once. Tiny Core 16 links TCZ payloads into the live filesystem concurrently, so the custom extension deliberately does not contain a second `/var/www/cgi-bin/pcp-functions`: that would race the stock web extension and make the winning navigation nondeterministic. After all payloads have been linked, the extension's `tce.installed` hook atomically points the live path at the uniquely staged patched file. This coupling and post-load behavior are explicit and tested.
 
 ## Mutable state
 

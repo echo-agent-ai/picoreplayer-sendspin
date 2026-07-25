@@ -13,7 +13,7 @@ The current compatibility profile is **piCorePlayer 11.1.0 64-bit + Sendspin v0.
 
 ## Status
 
-The host-side implementation and automated tests are functional, and the builder has produced and structurally re-inspected a real image. Raspberry Pi, DAC, Music Assistant, playback, synchronization, and reboot validation are still required. Do not mistake a structurally valid image for hardware validation.
+The host-side implementation and automated tests are functional, and the builder has produced and structurally re-inspected a real image. The original image booted on a Raspberry Pi 4B and joined Wi-Fi, and its Sendspin CGI worked by direct URL. That test exposed a Tiny Core parallel-extension race hiding the navigation tab; the corrected image is structurally verified but still needs a real-device retest. DAC, Music Assistant, playback, synchronization, and reboot validation remain required.
 
 ## Host requirements
 
@@ -78,6 +78,8 @@ After flashing and booting the generated image:
 4. enter the player name and optional Music Assistant server/audio device;
 5. enable Sendspin and save;
 6. inspect status and `/var/log/sendspin-player.log` if startup fails.
+
+The **Start** button does not change persistent enablement. On a fresh image, check **Enable Sendspin after boot** and press **Save** first; saving creates the enable marker and attempts to start the service. Disable Squeezelite before doing this.
 
 An empty server uses mDNS. An empty audio-device field lets miniaudio select the default ALSA sink configured by pCP. Use SSH and `sendspin-player --list-audio-devices` to get exact device names.
 
