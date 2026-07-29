@@ -1,0 +1,2641 @@
+diff --git a/internal/ui/model.go b/internal/ui/model.go
+index 173866d..a33a7ac 100644
+--- a/internal/ui/model.go
++++ b/internal/ui/model.go
+@@ -338,11 +338,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+ 				m.volume = 100
+ 			}
+ 			if m.volumeCtrl != nil {
+-				select {
+-				case m.volumeCtrl.Changes <- VolumeChangeMsg{Volume: m.volume, Muted: m.muted}:
+-				default:
+-					// Channel full, skip
+-				}
++				m.volumeCtrl.Publish(VolumeChangeMsg{Volume: m.volume, Muted: m.muted})
+ 			}
+ 		}
+ 	case "down":
+@@ -352,22 +348,14 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+ 				m.volume = 0
+ 			}
+ 			if m.volumeCtrl != nil {
+-				select {
+-				case m.volumeCtrl.Changes <- VolumeChangeMsg{Volume: m.volume, Muted: m.muted}:
+-				default:
+-					// Channel full, skip
+-				}
++				m.volumeCtrl.Publish(VolumeChangeMsg{Volume: m.volume, Muted: m.muted})
+ 			}
+ 		}
+ 	case "m":
+ 		m.muted = !m.muted
+ 		// Send volume change to player via channel
+ 		if m.volumeCtrl != nil {
+-			select {
+-			case m.volumeCtrl.Changes <- VolumeChangeMsg{Volume: m.volume, Muted: m.muted}:
+-			default:
+-				// Channel full, skip
+-			}
++			m.volumeCtrl.Publish(VolumeChangeMsg{Volume: m.volume, Muted: m.muted})
+ 		}
+ 	case " ":
+ 		if m.transportCtrl != nil {
+@@ -433,10 +421,11 @@ func (m *Model) applyStatus(msg StatusMsg) {
+ 	if msg.ArtworkPath != "" {
+ 		m.artworkPath = msg.ArtworkPath
+ 	}
+-	// Volume is always applied when explicitly sent (can be 0 for silent)
+-	// We rely on caller not sending Volume=0 in messages unless it's intentional
+-	if msg.Volume != 0 {
+-		m.volume = msg.Volume
++	if msg.Volume != nil {
++		m.volume = *msg.Volume
++	}
++	if msg.Muted != nil {
++		m.muted = *msg.Muted
+ 	}
+ 	// Always apply stats - they can legitimately be zero
+ 	m.received = msg.Received
+@@ -460,7 +449,8 @@ type StatusMsg struct {
+ 	Artist        string
+ 	Album         string
+ 	ArtworkPath   string
+-	Volume        int
++	Volume        *int
++	Muted         *bool
+ 	Received      int64
+ 	Played        int64
+ 	Dropped       int64
+diff --git a/internal/ui/model_test.go b/internal/ui/model_test.go
+index 02f4e36..b64e011 100644
+--- a/internal/ui/model_test.go
++++ b/internal/ui/model_test.go
+@@ -17,8 +17,8 @@ func TestNewModel(t *testing.T) {
+ 		t.Error("expected connected to be false initially")
+ 	}
+ 
+-	if model.volume != 100 {
+-		t.Errorf("expected default volume 100, got %d", model.volume)
++	if model.volume != 0 {
++		t.Errorf("expected fail-safe default volume 0, got %d", model.volume)
+ 	}
+ 
+ 	if model.muted {
+@@ -34,6 +34,27 @@ func TestNewModel(t *testing.T) {
+ 	}
+ }
+ 
++func TestVolumeControlCoalescesQueuedChangesToLatestState(t *testing.T) {
++	control := NewVolumeControl()
++	for _, change := range []VolumeChangeMsg{
++		{Volume: 80, Muted: false},
++		{Volume: 60, Muted: false},
++		{Volume: 20, Muted: true},
++	} {
++		control.Publish(change)
++	}
++
++	got := <-control.Changes
++	if got.Volume != 20 || !got.Muted {
++		t.Fatalf("queued state = (%d, %v), want latest (20, true)", got.Volume, got.Muted)
++	}
++	select {
++	case extra := <-control.Changes:
++		t.Fatalf("stale queued state remained: %+v", extra)
++	default:
++	}
++}
++
+ func TestStatusMsgConnected(t *testing.T) {
+ 	model := NewModel(Config{})
+ 
+@@ -159,8 +180,9 @@ func TestStatusMsgArtworkPath(t *testing.T) {
+ func TestStatusMsgVolume(t *testing.T) {
+ 	model := NewModel(Config{})
+ 
++	volume := 75
+ 	msg := StatusMsg{
+-		Volume: 75,
++		Volume: &volume,
+ 	}
+ 
+ 	model.applyStatus(msg)
+@@ -246,26 +268,23 @@ func TestMultipleStatusUpdates(t *testing.T) {
+ func TestStatusMsgZeroValues(t *testing.T) {
+ 	model := NewModel(Config{})
+ 
+-	// Set some non-zero values first
++	volume := 75
+ 	model.applyStatus(StatusMsg{
+-		Volume:   75,
++		Volume:   &volume,
+ 		Received: 100,
+ 	})
+ 
+-	// Apply zero values - Volume should not update (0 is ignored), but stats should
++	zero := 0
+ 	model.applyStatus(StatusMsg{
+-		Volume:   0,
++		Volume:   &zero,
+ 		Received: 0,
+ 	})
+ 
+-	// Volume should NOT be updated to 0 (0 is special case)
+-	if model.volume == 0 {
+-		t.Error("volume should not be updated to 0")
++	if model.volume != 0 {
++		t.Errorf("explicit zero volume was not applied: %d", model.volume)
+ 	}
+-
+-	// Stats should be updated (0 is valid)
+ 	if model.received != 0 {
+-		t.Error("received stats should be updated to 0")
++		t.Errorf("expected received to update to 0, got %d", model.received)
+ 	}
+ }
+ 
+diff --git a/internal/ui/tui.go b/internal/ui/tui.go
+index f46cb99..a847b6a 100644
+--- a/internal/ui/tui.go
++++ b/internal/ui/tui.go
+@@ -13,11 +13,23 @@ type VolumeControl struct {
+ 
+ func NewVolumeControl() *VolumeControl {
+ 	return &VolumeControl{
+-		Changes: make(chan VolumeChangeMsg, 10),
++		Changes: make(chan VolumeChangeMsg, 1),
+ 		Quit:    make(chan QuitMsg, 1),
+ 	}
+ }
+ 
++// Publish coalesces pending changes so delayed startup applies the user's
++// latest requested state rather than an arbitrary earlier keypress.
++func (v *VolumeControl) Publish(change VolumeChangeMsg) {
++	for {
++		select {
++		case v.Changes <- change:
++			return
++		case <-v.Changes:
++		}
++	}
++}
++
+ type TransportMsg struct {
+ 	Command string // "play", "pause", "toggle", "next", "previous", "reconnect"
+ }
+@@ -39,6 +51,8 @@ func NewTransportControl() *TransportControl {
+ type Config struct {
+ 	VolumeCtrl    *VolumeControl
+ 	TransportCtrl *TransportControl
++	InitialVolume int
++	InitialMuted  bool
+ 	// ConfigPath is where WriteStringKey persists settings like audio_device.
+ 	// Empty disables the Save action in modals that would write to disk.
+ 	ConfigPath string
+@@ -49,7 +63,8 @@ type Config struct {
+ 
+ func NewModel(cfg Config) Model {
+ 	return Model{
+-		volume:        100,
++		volume:        cfg.InitialVolume,
++		muted:         cfg.InitialMuted,
+ 		state:         "idle",
+ 		playbackState: "idle",
+ 		volumeCtrl:    cfg.VolumeCtrl,
+diff --git a/main.go b/main.go
+index 9bb2d98..c931ec9 100644
+--- a/main.go
++++ b/main.go
+@@ -133,6 +133,8 @@ func main() {
+ 		tuiProg, err = ui.Run(ui.Config{
+ 			VolumeCtrl:    volumeCtrl,
+ 			TransportCtrl: transportCtrl,
++			InitialVolume: 0,
++			InitialMuted:  false,
+ 			ConfigPath:    uiConfigPath,
+ 			AudioDevice:   *audioDevice,
+ 		})
+@@ -196,7 +198,8 @@ func main() {
+ 	config := sendspin.PlayerConfig{
+ 		ServerAddr:     serverAddress,
+ 		PlayerName:     playerName,
+-		Volume:         100,
++		Volume:         0,
++		Muted:          false,
+ 		BufferMs:       *bufferMs,
+ 		StaticDelayMs:  *staticDelayMs,
+ 		PreferredCodec: *preferredCodec,
+@@ -211,12 +214,16 @@ func main() {
+ 			SoftwareVersion: version.Version,
+ 		},
+ 		OnStateChange: func(state sendspin.PlayerState) {
++			volume := state.Volume
++			muted := state.Muted
+ 			updateTUI(ui.StatusMsg{
+ 				Codec:         state.Codec,
+ 				SampleRate:    state.SampleRate,
+ 				Channels:      state.Channels,
+ 				BitDepth:      state.BitDepth,
+ 				PlaybackState: state.State,
++				Volume:        &volume,
++				Muted:         &muted,
+ 			})
+ 			connected := state.Connected
+ 			serverLabel := serverAddress
+@@ -306,8 +313,9 @@ func handleVolumeControl(player *sendspin.Player, volumeCtrl *ui.VolumeControl)
+ 		select {
+ 		case vol := <-volumeCtrl.Changes:
+ 			log.Printf("Volume change: %d%%, muted=%v", vol.Volume, vol.Muted)
+-			player.SetVolume(vol.Volume)
+-			player.Mute(vol.Muted)
++			if err := player.SetVolumeState(vol.Volume, vol.Muted); err != nil {
++				log.Printf("Volume state change rejected: %v", err)
++			}
+ 		case <-volumeCtrl.Quit:
+ 			return
+ 		}
+diff --git a/pkg/audio/output/malgo.go b/pkg/audio/output/malgo.go
+index 1a5dd5b..5b53c44 100644
+--- a/pkg/audio/output/malgo.go
++++ b/pkg/audio/output/malgo.go
+@@ -3,14 +3,19 @@
+ package output
+ 
+ import (
++	"bytes"
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"log"
+ 	"runtime"
+ 	"sort"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
++	"unicode"
++	"unicode/utf8"
+ 	"unsafe"
+ 
+ 	"github.com/Sendspin/sendspin-go/pkg/audio"
+@@ -21,9 +26,35 @@ import (
+ // Returned by ListPlaybackDevices and used to select a specific device when
+ // constructing a Malgo output.
+ type PlaybackDevice struct {
+-	Name      string
+-	IsDefault bool
+-	ID        malgo.DeviceID
++	Name       string
++	Identifier string
++	IsDefault  bool
++	ID         malgo.DeviceID
++}
++
++func playbackDeviceIdentifier(id malgo.DeviceID, name, goos string) string {
++	if goos == "linux" {
++		end := bytes.IndexByte(id[:], 0)
++		if end < 0 {
++			end = len(id)
++		}
++		if end > 0 {
++			identifier := string(id[:end])
++			if utf8.ValidString(identifier) && strings.IndexFunc(identifier, unicode.IsControl) < 0 {
++				return identifier
++			}
++		}
++	}
++	return name
++}
++
++func playbackDeviceFromValues(id malgo.DeviceID, name string, isDefault bool, goos string) PlaybackDevice {
++	return PlaybackDevice{
++		Name:       name,
++		Identifier: playbackDeviceIdentifier(id, name, goos),
++		IsDefault:  isDefault,
++		ID:         id,
++	}
+ }
+ 
+ type Malgo struct {
+@@ -35,15 +66,77 @@ type Malgo struct {
+ 	sampleRate int
+ 	channels   int
+ 	bitDepth   int
+-	volume     int
+-	muted      bool
+-	ready      bool
++	// volumeState packs gain and mute into one atomic word so a buffer can
++	// never observe a torn old-volume/new-mute combination.
++	volumeState atomic.Uint32
++	ready       bool
+ 
+ 	// Ring buffer for callback-based playback
+ 	ringBuffer *RingBuffer
+ 	mu         sync.Mutex
+ }
+ 
++type playbackDeviceInitializer func(malgo.DeviceConfig) (*malgo.Device, error)
++
++const malgoMutedBit uint32 = 1 << 31
++
++func packMalgoVolumeState(volume int, muted bool) uint32 {
++	state := uint32(volume)
++	if muted {
++		state |= malgoMutedBit
++	}
++	return state
++}
++
++func unpackMalgoVolumeState(state uint32) (int, bool) {
++	return int(state &^ malgoMutedBit), state&malgoMutedBit != 0
++}
++
++func logMiniaudioBackend(message string) {
++	message = strings.TrimSpace(message)
++	if message != "" {
++		log.Printf("miniaudio: %s", message)
++	}
++}
++
++// initPlaybackDevice preserves the 20 ms Raspberry Pi callback-stall
++// workaround on the first attempt. An explicitly selected ALSA plugin PCM may
++// reject fixed-period negotiation with EOPNOTSUPP/ENOTTY, which miniaudio
++// reports as ErrInvalidOperation. Only for that exact result, retry once with
++// period 0 so ALSA can choose a period compatible with the virtual graph.
++func initPlaybackDevice(config malgo.DeviceConfig, allowDefaultPeriodFallback bool, initialize playbackDeviceInitializer) (*malgo.Device, uint32, error) {
++	requestedPeriod := config.PeriodSizeInMilliseconds
++	device, err := initialize(config)
++	if err == nil {
++		return device, requestedPeriod, nil
++	}
++	if !allowDefaultPeriodFallback || requestedPeriod == 0 || !errors.Is(err, malgo.ErrInvalidOperation) {
++		return nil, requestedPeriod, err
++	}
++
++	config.PeriodSizeInMilliseconds = 0
++	device, fallbackErr := initialize(config)
++	if fallbackErr != nil {
++		return nil, 0, fmt.Errorf("fixed %dms period failed (%v); ALSA-selected period retry failed: %w", requestedPeriod, err, fallbackErr)
++	}
++	return device, 0, nil
++}
++
++// startPlaybackDevice publishes every field read by miniaudio's data callback
++// before Start can invoke that callback on another thread.
++func (m *Malgo) startPlaybackDevice(sampleRate, channels, bitDepth int, start func() error) error {
++	m.sampleRate = sampleRate
++	m.channels = channels
++	m.bitDepth = bitDepth
++	if err := start(); err != nil {
++		m.sampleRate = 0
++		m.channels = 0
++		m.bitDepth = 0
++		return err
++	}
++	return nil
++}
++
+ // RingBuffer provides thread-safe circular buffer for audio samples
+ type RingBuffer struct {
+ 	buffer   []int32
+@@ -118,13 +211,15 @@ func (rb *RingBuffer) Free() int {
+ func NewMalgo(deviceName string) Output {
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 
+-	return &Malgo{
++	m := &Malgo{
+ 		ctx:        ctx,
+ 		cancel:     cancel,
+ 		deviceName: deviceName,
+-		volume:     100,
+-		muted:      false,
+ 	}
++	// A newly started device must be silent until Player installs its restored
++	// durable state. One packed store also gives readers an indivisible pair.
++	m.volumeState.Store(packMalgoVolumeState(0, true))
++	return m
+ }
+ 
+ // ListPlaybackDevices enumerates every playback device miniaudio can see.
+@@ -147,11 +242,7 @@ func ListPlaybackDevices() ([]PlaybackDevice, error) {
+ 
+ 	out := make([]PlaybackDevice, 0, len(infos))
+ 	for _, info := range infos {
+-		out = append(out, PlaybackDevice{
+-			Name:      info.Name(),
+-			IsDefault: info.IsDefault != 0,
+-			ID:        info.ID,
+-		})
++		out = append(out, playbackDeviceFromValues(info.ID, info.Name(), info.IsDefault != 0, runtime.GOOS))
+ 	}
+ 	return out, nil
+ }
+@@ -185,6 +276,11 @@ func matchDevice(devices []PlaybackDevice, requested string) (*PlaybackDevice, e
+ 		}
+ 		return &devices[0], nil
+ 	}
++	for i := range devices {
++		if devices[i].Identifier != "" && devices[i].Identifier == requested {
++			return &devices[i], nil
++		}
++	}
+ 	for i := range devices {
+ 		if devices[i].Name == requested {
+ 			return &devices[i], nil
+@@ -233,7 +329,7 @@ func (m *Malgo) Open(sampleRate, channels, bitDepth int) error {
+ 	}
+ 
+ 	if m.malgoCtx == nil {
+-		ctx, err := malgo.InitContext(nil, malgo.ContextConfig{}, nil)
++		ctx, err := malgo.InitContext(nil, malgo.ContextConfig{}, logMiniaudioBackend)
+ 		if err != nil {
+ 			return fmt.Errorf("failed to initialize malgo context: %w", err)
+ 		}
+@@ -284,11 +380,7 @@ func (m *Malgo) Open(sampleRate, channels, bitDepth int) error {
+ 	}
+ 	catalog := make([]PlaybackDevice, 0, len(infos))
+ 	for _, info := range infos {
+-		catalog = append(catalog, PlaybackDevice{
+-			Name:      info.Name(),
+-			IsDefault: info.IsDefault != 0,
+-			ID:        info.ID,
+-		})
++		catalog = append(catalog, playbackDeviceFromValues(info.ID, info.Name(), info.IsDefault != 0, runtime.GOOS))
+ 	}
+ 	chosen, err := matchDevice(catalog, m.deviceName)
+ 	if err != nil {
+@@ -326,24 +418,26 @@ func (m *Malgo) Open(sampleRate, channels, bitDepth int) error {
+ 		Data: onSamples,
+ 	}
+ 
+-	device, err := malgo.InitDevice(m.malgoCtx.Context, deviceConfig, deviceCallbacks)
++	device, usedPeriod, err := initPlaybackDevice(deviceConfig, m.deviceName != "", func(config malgo.DeviceConfig) (*malgo.Device, error) {
++		return malgo.InitDevice(m.malgoCtx.Context, config, deviceCallbacks)
++	})
+ 	if err != nil {
+ 		return fmt.Errorf("failed to initialize playback device: %w", err)
+ 	}
++	if usedPeriod != deviceConfig.PeriodSizeInMilliseconds {
++		log.Printf("Playback device %s rejected fixed period=%dms; initialized with ALSA-selected period", chosenLabel, deviceConfig.PeriodSizeInMilliseconds)
++	}
+ 
+-	if err := device.Start(); err != nil {
++	if err := m.startPlaybackDevice(sampleRate, channels, bitDepth, device.Start); err != nil {
+ 		device.Uninit()
+ 		return fmt.Errorf("failed to start device: %w", err)
+ 	}
+ 
+ 	m.device = device
+-	m.sampleRate = sampleRate
+-	m.channels = channels
+-	m.bitDepth = bitDepth
+ 	m.ready = true
+ 
+ 	log.Printf("Audio output initialized: device=%s %dHz/%dch/%d-bit period=%dms (malgo/%s)",
+-		chosenLabel, sampleRate, channels, bitDepth, deviceConfig.PeriodSizeInMilliseconds, formatName(format))
++		chosenLabel, sampleRate, channels, bitDepth, usedPeriod, formatName(format))
+ 
+ 	return nil
+ }
+@@ -365,7 +459,8 @@ func (m *Malgo) Write(samples []int32) error {
+ 		maxStallTime  = 50 * time.Millisecond
+ 	)
+ 
+-	volumedSamples := applyVolume(samples, m.volume, m.muted)
++	volume, muted := m.loadVolumeState()
++	volumedSamples := applyVolume(samples, volume, muted)
+ 
+ 	written := 0
+ 	lastProgress := time.Now()
+@@ -479,21 +574,52 @@ func (m *Malgo) SetVolume(volume int) {
+ 	if volume > 100 {
+ 		volume = 100
+ 	}
+-	m.volume = volume
++	for {
++		old := m.volumeState.Load()
++		_, muted := unpackMalgoVolumeState(old)
++		if m.volumeState.CompareAndSwap(old, packMalgoVolumeState(volume, muted)) {
++			break
++		}
++	}
+ 	log.Printf("Volume set to %d", volume)
+ }
+ 
+ func (m *Malgo) SetMuted(muted bool) {
+-	m.muted = muted
++	for {
++		old := m.volumeState.Load()
++		volume, _ := unpackMalgoVolumeState(old)
++		if m.volumeState.CompareAndSwap(old, packMalgoVolumeState(volume, muted)) {
++			break
++		}
++	}
+ 	log.Printf("Muted: %v", muted)
+ }
+ 
++// SetVolumeState publishes gain and mute together for callers that already
++// hold a complete actuator state.
++func (m *Malgo) SetVolumeState(volume int, muted bool) {
++	if volume < 0 {
++		volume = 0
++	}
++	if volume > 100 {
++		volume = 100
++	}
++	m.volumeState.Store(packMalgoVolumeState(volume, muted))
++	log.Printf("Volume state set to %d, muted=%v", volume, muted)
++}
++
++func (m *Malgo) loadVolumeState() (int, bool) {
++	return unpackMalgoVolumeState(m.volumeState.Load())
++}
++
+ func (m *Malgo) GetVolume() int {
+-	return m.volume
++	volume, _ := m.loadVolumeState()
++	return volume
+ }
+ 
+ func (m *Malgo) IsMuted() bool {
+-	return m.muted
++	_, muted := m.loadVolumeState()
++	return muted
+ }
+ 
+ func formatName(format malgo.FormatType) string {
+diff --git a/pkg/audio/output/malgo_test.go b/pkg/audio/output/malgo_test.go
+index b283990..bda2fcf 100644
+--- a/pkg/audio/output/malgo_test.go
++++ b/pkg/audio/output/malgo_test.go
+@@ -2,6 +2,8 @@
+ package output
+ 
+ import (
++	"bytes"
++	"log"
+ 	"strings"
+ 	"testing"
+ 
+@@ -18,6 +20,70 @@ func newDevice(name string, isDefault bool, marker byte) PlaybackDevice {
+ 	return PlaybackDevice{Name: name, IsDefault: isDefault, ID: id}
+ }
+ 
++func deviceIDWithText(value string) malgo.DeviceID {
++	var id malgo.DeviceID
++	copy(id[:], value)
++	return id
++}
++
++func TestPlaybackDeviceIdentifierUsesRawALSAID(t *testing.T) {
++	id := deviceIDWithText("equal")
++
++	got := playbackDeviceIdentifier(id, "ALSA Equalizer", "linux")
++
++	if got != "equal" {
++		t.Fatalf("identifier = %q, want raw ALSA PCM identifier %q", got, "equal")
++	}
++}
++
++func TestPlaybackDeviceIdentifierRejectsUnsafeOrNonLinuxIDs(t *testing.T) {
++	invalidUTF8 := malgo.DeviceID{}
++	invalidUTF8[0] = 0xff
++	tests := []struct {
++		name string
++		id   malgo.DeviceID
++		goos string
++	}{
++		{name: "control character", id: deviceIDWithText("equal\ninjected"), goos: "linux"},
++		{name: "invalid UTF-8", id: invalidUTF8, goos: "linux"},
++		{name: "non-Linux binary union", id: deviceIDWithText("equal"), goos: "windows"},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			got := playbackDeviceIdentifier(test.id, "Friendly device", test.goos)
++			if got != "Friendly device" {
++				t.Fatalf("identifier = %q, want safe friendly-name fallback", got)
++			}
++		})
++	}
++}
++
++func TestPlaybackDeviceFromValuesCarriesMachineIdentifier(t *testing.T) {
++	id := deviceIDWithText("equal")
++
++	got := playbackDeviceFromValues(id, "ALSA Equalizer", true, "linux")
++
++	if got.Identifier != "equal" || got.Name != "ALSA Equalizer" || !got.IsDefault || got.ID != id {
++		t.Fatalf("playback device = %+v, want identifier/name/default/opaque ID preserved", got)
++	}
++}
++
++func TestMatchDevice_ExactIdentifierMatch(t *testing.T) {
++	devices := []PlaybackDevice{
++		{Name: "ALSA Equalizer", Identifier: "equal", ID: deviceIDWithText("equal")},
++		{Name: "IQaudio DAC", Identifier: "hw:CARD=IQaudIODAC", ID: deviceIDWithText("hw:CARD=IQaudIODAC")},
++	}
++
++	got, err := matchDevice(devices, "equal")
++
++	if err != nil {
++		t.Fatalf("matchDevice returned error: %v", err)
++	}
++	if got == nil || got.Name != "ALSA Equalizer" {
++		t.Fatalf("matched device = %+v, want ALSA Equalizer", got)
++	}
++}
++
+ func TestMatchDevice_EmptyRequest(t *testing.T) {
+ 	tests := []struct {
+ 		name       string
+@@ -230,3 +296,93 @@ func TestMatchDevice_NoMatchQuotesNames(t *testing.T) {
+ 		t.Errorf("name should appear quoted in error so embedded comma is unambiguous: %q", msg)
+ 	}
+ }
++
++func TestNewMalgoStartsFailSafeSilent(t *testing.T) {
++	m, ok := NewMalgo("").(*Malgo)
++	if !ok {
++		t.Fatal("NewMalgo did not return *Malgo")
++	}
++	defer m.Close()
++	if got := m.GetVolume(); got != 0 {
++		t.Fatalf("initial volume = %d, want fail-safe 0", got)
++	}
++	if !m.IsMuted() {
++		t.Fatal("new output starts unmuted; want muted until Player restores state")
++	}
++}
++
++func TestMalgoSetVolumeStatePublishesOnePairedSnapshot(t *testing.T) {
++	m, ok := NewMalgo("").(*Malgo)
++	if !ok {
++		t.Fatal("NewMalgo did not return *Malgo")
++	}
++	defer m.Close()
++
++	m.SetVolumeState(73, false)
++	volume, muted := m.loadVolumeState()
++	if volume != 73 || muted {
++		t.Fatalf("paired state = (%d, %v), want (73, false)", volume, muted)
++	}
++}
++
++func TestInitPlaybackDeviceRetriesExplicitDeviceWithALSADefaultPeriod(t *testing.T) {
++	config := malgo.DefaultDeviceConfig(malgo.Playback)
++	config.PeriodSizeInMilliseconds = 20
++
++	var attemptedPeriods []uint32
++	device, usedPeriod, err := initPlaybackDevice(config, true, func(attempt malgo.DeviceConfig) (*malgo.Device, error) {
++		attemptedPeriods = append(attemptedPeriods, attempt.PeriodSizeInMilliseconds)
++		if len(attemptedPeriods) == 1 {
++			return nil, malgo.ErrInvalidOperation
++		}
++		return nil, nil
++	})
++	if err != nil {
++		t.Fatalf("initPlaybackDevice: %v", err)
++	}
++	if device != nil {
++		t.Fatalf("test initializer returned nil device, got %#v", device)
++	}
++	if got, want := attemptedPeriods, []uint32{20, 0}; len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
++		t.Fatalf("attempted periods = %v, want %v", got, want)
++	}
++	if usedPeriod != 0 {
++		t.Fatalf("used period = %dms, want ALSA-selected 0ms", usedPeriod)
++	}
++}
++
++func TestMiniaudioBackendLogPreservesOperationAndTrimsNewline(t *testing.T) {
++	var output bytes.Buffer
++	previousWriter := log.Writer()
++	previousFlags := log.Flags()
++	log.SetOutput(&output)
++	log.SetFlags(0)
++	defer func() {
++		log.SetOutput(previousWriter)
++		log.SetFlags(previousFlags)
++	}()
++
++	logMiniaudioBackend("snd_pcm_hw_params_set_periods_near() failed: Operation not supported\n")
++	got := output.String()
++	if got != "miniaudio: snd_pcm_hw_params_set_periods_near() failed: Operation not supported\n" {
++		t.Fatalf("backend log = %q", got)
++	}
++}
++
++func TestStartPlaybackDevicePublishesFormatBeforeCallbackCanRun(t *testing.T) {
++	m := &Malgo{}
++	startCalled := false
++	err := m.startPlaybackDevice(44100, 2, 16, func() error {
++		startCalled = true
++		if m.sampleRate != 44100 || m.channels != 2 || m.bitDepth != 16 {
++			t.Fatalf("callback-visible format during Start = %dHz/%dch/%dbit", m.sampleRate, m.channels, m.bitDepth)
++		}
++		return nil
++	})
++	if err != nil {
++		t.Fatalf("startPlaybackDevice: %v", err)
++	}
++	if !startCalled {
++		t.Fatal("start function was not called")
++	}
++}
+diff --git a/pkg/audio/output/output.go b/pkg/audio/output/output.go
+index 98c24b0..78d5472 100644
+--- a/pkg/audio/output/output.go
++++ b/pkg/audio/output/output.go
+@@ -7,6 +7,15 @@ type Output interface {
+ 	Open(sampleRate, channels, bitDepth int) error
+ 	Write(samples []int32) error
+ 	Close() error
++	// SetVolume and SetMuted may be called while Player serializes gain state.
++	// Implementations must not synchronously re-enter their caller from either
++	// setter.
+ 	SetVolume(volume int)
+ 	SetMuted(muted bool)
+ }
++
++// VolumeStateSetter is implemented by outputs that can publish gain and mute
++// as one indivisible state. Player prefers this over the two legacy setters.
++type VolumeStateSetter interface {
++	SetVolumeState(volume int, muted bool)
++}
+diff --git a/pkg/audio/output/query.go b/pkg/audio/output/query.go
+index 82079bf..148acc8 100644
+--- a/pkg/audio/output/query.go
++++ b/pkg/audio/output/query.go
+@@ -4,6 +4,7 @@ package output
+ 
+ import (
+ 	"fmt"
++	"runtime"
+ 
+ 	"github.com/gen2brain/malgo"
+ )
+@@ -40,11 +41,7 @@ func QueryDeviceCapabilities(deviceName string) (maxSampleRate, maxBitDepth int,
+ 
+ 	catalog := make([]PlaybackDevice, 0, len(infos))
+ 	for _, info := range infos {
+-		catalog = append(catalog, PlaybackDevice{
+-			Name:      info.Name(),
+-			IsDefault: info.IsDefault != 0,
+-			ID:        info.ID,
+-		})
++		catalog = append(catalog, playbackDeviceFromValues(info.ID, info.Name(), info.IsDefault != 0, runtime.GOOS))
+ 	}
+ 
+ 	chosen, err := matchDevice(catalog, deviceName)
+diff --git a/pkg/protocol/client.go b/pkg/protocol/client.go
+index 363781d..61f5bf0 100644
+--- a/pkg/protocol/client.go
++++ b/pkg/protocol/client.go
+@@ -32,6 +32,11 @@ const (
+ 
+ 	// ArtworkChannelCount is the maximum number of artwork channels the spec allocates binary IDs for.
+ 	ArtworkChannelCount = 4
++
++	// maxPendingControlCommands bounds the lossless FIFO between the WebSocket
++	// reader and the application consumer. Hitting the bound closes the
++	// connection explicitly rather than silently dropping safety state.
++	maxPendingControlCommands = 256
+ )
+ 
+ // Heartbeat parameters. Vars (not consts) so tests can override with shorter
+@@ -42,6 +47,9 @@ const (
+ //	writeWait:  bound on each WriteControl call so a slow socket doesn't
+ //	            block the ping goroutine forever.
+ //
++// A control-write failure closes the client directly, so socket loss remains
++// observable even if another delivery path is backpressured.
++//
+ // Invariant: pingPeriod < pongWait. Otherwise the deadline can expire
+ // before our next ping has a chance to elicit a pong.
+ var (
+@@ -60,6 +68,12 @@ type Config struct {
+ 	ArtworkV1Support    *ArtworkV1Support
+ 	VisualizerV1Support *VisualizerV1Support
+ 
++	InitialPlayerState *PlayerState
++	// InitialPlayerStateProvider is evaluated immediately before the first
++	// client/state write. It takes precedence over InitialPlayerState and avoids
++	// snapshots going stale while a connection is being established.
++	InitialPlayerStateProvider func() PlayerState
++
+ 	// SupportedRoles overrides the auto-built role list in the client/hello
+ 	// message. When nil or empty, handshake() builds the list from the V1
+ 	// support fields above (player@v1 + metadata@v1 always, plus artwork@v1
+@@ -72,9 +86,10 @@ type Config struct {
+ }
+ 
+ type Client struct {
+-	config Config
+-	conn   *websocket.Conn
+-	mu     sync.RWMutex
++	config  Config
++	conn    *websocket.Conn
++	mu      sync.RWMutex
++	writeMu sync.Mutex
+ 
+ 	AudioChunks   chan AudioChunk
+ 	ArtworkChunks chan ArtworkChunk
+@@ -98,6 +113,11 @@ type Client struct {
+ 	connected bool
+ 	ctx       context.Context
+ 	cancel    context.CancelFunc
++
++	controlMu           sync.Mutex
++	controlQueue        []PlayerCommand
++	controlWake         chan struct{}
++	controlDispatchOnce sync.Once
+ }
+ 
+ type AudioChunk struct {
+@@ -146,6 +166,7 @@ func newClient(config Config) *Client {
+ 		StreamEnd:     make(chan StreamEnd, 1),
+ 		ServerState:   make(chan ServerStateMessage, 10),
+ 		GroupUpdate:   make(chan GroupUpdate, 10),
++		controlWake:   make(chan struct{}, 1),
+ 		ctx:           ctx,
+ 		cancel:        cancel,
+ 	}
+@@ -218,11 +239,10 @@ func (c *Client) Start() error {
+ }
+ 
+ // pingLoop sends a periodic WebSocket control ping. The server's pong
+-// reply arrives via the PongHandler installed in Start, which resets
+-// the read deadline. Exits on context cancel or write failure; on
+-// write failure we just return — readMessages's defer is responsible
+-// for the Close, so calling it from here would race that path.
+-//
++// reply arrives via the PongHandler installed in Start, which resets the
++// read deadline. Exits on context cancellation; a control-write failure closes
++// the client immediately so backpressure in the read path cannot hide it.
++
+ // The period and write deadline are passed as args (rather than read
+ // from the package vars) so the read happens-before the goroutine
+ // launch; tests that mutate the package vars between cases stay clean
+@@ -233,18 +253,18 @@ func (c *Client) pingLoop(period, writeDeadline time.Duration) {
+ 	for {
+ 		select {
+ 		case <-ticker.C:
+-			c.mu.Lock()
++			c.mu.RLock()
+ 			conn := c.conn
+-			if conn == nil {
+-				c.mu.Unlock()
++			connected := c.connected
++			c.mu.RUnlock()
++			if conn == nil || !connected {
+ 				return
+ 			}
+ 			err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeDeadline))
+-			c.mu.Unlock()
+ 			if err != nil {
+-				// Write failure on a control frame means the connection
+-				// is going down. Don't bother retrying — readMessages
+-				// will hit the read deadline and tear down.
++				// This writer is independent of the WebSocket read path, so a
++				// failed ping can tear down even if command delivery is stalled.
++				c.Close()
+ 				return
+ 			}
+ 		case <-c.ctx.Done():
+@@ -318,14 +338,24 @@ func (c *Client) handshake() error {
+ 
+ 	log.Printf("Handshake complete with server")
+ 
+-	// Send initial state per spec (client/state with nested player object)
+-	state := ClientStateMessage{
+-		Player: &PlayerState{
+-			State:  "synchronized",
+-			Volume: 100,
+-			Muted:  false,
+-		},
++	// Send initial state per spec. The zero-value fallback is deliberately
++	// silent; a direct protocol client that did not supply state must never
++	// announce maximum gain. A provider is evaluated at the last possible
++	// moment so a long dial/hello exchange cannot stale the snapshot.
++	initialPlayerState := PlayerState{
++		State:  "synchronized",
++		Volume: 0,
++		Muted:  false,
+ 	}
++	if c.config.InitialPlayerStateProvider != nil {
++		initialPlayerState = c.config.InitialPlayerStateProvider()
++	} else if c.config.InitialPlayerState != nil {
++		initialPlayerState = *c.config.InitialPlayerState
++	}
++	if initialPlayerState.State == "" {
++		initialPlayerState.State = "synchronized"
++	}
++	state := ClientStateMessage{Player: &initialPlayerState}
+ 
+ 	stateMsg := Message{
+ 		Type:    "client/state",
+@@ -405,14 +435,83 @@ func (c *Client) buildSupportedRoles() []string {
+ }
+ 
+ func (c *Client) sendJSON(msg Message) error {
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
++	c.writeMu.Lock()
++	defer c.writeMu.Unlock()
+ 
+-	if !c.connected {
++	c.mu.RLock()
++	connected := c.connected
++	conn := c.conn
++	c.mu.RUnlock()
++	if !connected || conn == nil {
+ 		return fmt.Errorf("not connected")
+ 	}
+ 
+-	return c.conn.WriteJSON(msg)
++	return conn.WriteJSON(msg)
++}
++
++func (c *Client) startControlDispatcher() {
++	c.controlDispatchOnce.Do(func() {
++		go c.dispatchControlMessages()
++	})
++}
++
++func (c *Client) enqueueControlCommand(command PlayerCommand) {
++	select {
++	case <-c.ctx.Done():
++		return
++	default:
++	}
++	c.startControlDispatcher()
++	c.controlMu.Lock()
++	select {
++	case <-c.ctx.Done():
++		c.controlMu.Unlock()
++		return
++	default:
++	}
++	if len(c.controlQueue) >= maxPendingControlCommands {
++		c.controlMu.Unlock()
++		log.Printf(
++			"Control command queue exceeded %d entries; closing connection without dropping silently",
++			maxPendingControlCommands,
++		)
++		c.Close()
++		return
++	}
++	c.controlQueue = append(c.controlQueue, command)
++	select {
++	case c.controlWake <- struct{}{}:
++	default:
++	}
++	c.controlMu.Unlock()
++}
++
++func (c *Client) dispatchControlMessages() {
++	for {
++		c.controlMu.Lock()
++		if len(c.controlQueue) == 0 {
++			c.controlMu.Unlock()
++			select {
++			case <-c.controlWake:
++				continue
++			case <-c.ctx.Done():
++				return
++			}
++		}
++		command := c.controlQueue[0]
++		c.controlQueue[0] = PlayerCommand{}
++		c.controlQueue = c.controlQueue[1:]
++		if len(c.controlQueue) == 0 {
++			c.controlQueue = nil
++		}
++		c.controlMu.Unlock()
++
++		select {
++		case c.ControlMsgs <- command:
++		case <-c.ctx.Done():
++			return
++		}
++	}
+ }
+ 
+ func (c *Client) readMessages() {
+@@ -493,12 +592,9 @@ func (c *Client) handleJSONMessage(data []byte) {
+ 			return
+ 		}
+ 		if cmdMsg.Player != nil {
+-			select {
+-			case c.ControlMsgs <- *cmdMsg.Player:
+-			case <-c.ctx.Done():
+-			default:
+-				log.Printf("ControlMsgs channel full, dropping command")
+-			}
++			// Keep the WebSocket reader independent from synchronous persistence
++			// callbacks so peer close remains observable under backpressure.
++			c.enqueueControlCommand(*cmdMsg.Player)
+ 		}
+ 
+ 	case "server/time":
+@@ -612,6 +708,27 @@ func (c *Client) SendGoodbye(reason string) error {
+ 	return c.sendJSON(msg)
+ }
+ 
++// CloseWithGoodbye gives the advisory goodbye a strict best-effort window,
++// then closes the socket regardless of a stalled writer.
++func (c *Client) CloseWithGoodbye(reason string, timeout time.Duration) {
++	if timeout <= 0 {
++		c.Close()
++		return
++	}
++	done := make(chan struct{})
++	go func() {
++		_ = c.SendGoodbye(reason)
++		close(done)
++	}()
++	timer := time.NewTimer(timeout)
++	defer timer.Stop()
++	select {
++	case <-done:
++	case <-timer.C:
++	}
++	c.Close()
++}
++
+ // SendRequestFormat sends a stream/request-format message asking the server to
+ // switch the player stream to a different codec/format. Zero-valued fields are
+ // omitted, asking the server to keep the current value. The server responds
+@@ -637,13 +754,17 @@ func (c *Client) SendTimeSync(t1 int64) error {
+ }
+ 
+ func (c *Client) Close() {
++	// Cancellation and socket close must not wait behind a stalled data writer.
++	c.cancel()
++
+ 	c.mu.Lock()
+-	defer c.mu.Unlock()
++	connected := c.connected
++	conn := c.conn
++	c.connected = false
++	c.mu.Unlock()
+ 
+-	if c.connected {
+-		c.connected = false
+-		c.cancel()
+-		c.conn.Close()
++	if connected && conn != nil {
++		_ = conn.Close()
+ 		log.Printf("Connection closed")
+ 	}
+ }
+diff --git a/pkg/protocol/client_test.go b/pkg/protocol/client_test.go
+index 7d228c3..606ac28 100644
+--- a/pkg/protocol/client_test.go
++++ b/pkg/protocol/client_test.go
+@@ -146,6 +146,184 @@ func TestHandleBinaryMessage_UnknownTypeLogged(t *testing.T) {
+ 	}
+ }
+ 
++func TestHandleJSONMessage_ControlCommandBurstUsesBackpressureWithoutDrops(t *testing.T) {
++	client := NewClient(Config{ServerAddr: "localhost:0", ClientID: "t", Name: "t"})
++	defer client.Close()
++	want := make([]PlayerCommand, 0, 25)
++	for volume := 1; volume <= 24; volume++ {
++		want = append(want, PlayerCommand{Command: "volume", Volume: volume})
++	}
++	want = append(want, PlayerCommand{Command: "mute", Mute: true})
++
++	received := make(chan PlayerCommand, len(want))
++	go func() {
++		// Let the producer fill the ten-slot buffer before consuming. A lossy
++		// non-blocking producer will discard the tail of this burst.
++		time.Sleep(25 * time.Millisecond)
++		for range want {
++			received <- <-client.ControlMsgs
++		}
++	}()
++
++	for _, command := range want {
++		data, err := json.Marshal(Message{
++			Type: "server/command",
++			Payload: ServerCommandMessage{
++				Player: &command,
++			},
++		})
++		if err != nil {
++			t.Fatalf("marshal command: %v", err)
++		}
++		client.handleJSONMessage(data)
++	}
++
++	got := make([]PlayerCommand, 0, len(want))
++	deadline := time.After(2 * time.Second)
++	for range want {
++		select {
++		case command := <-received:
++			got = append(got, command)
++		case <-deadline:
++			t.Fatalf("received %d/%d commands; tail was dropped", len(got), len(want))
++		}
++	}
++	if !reflect.DeepEqual(got, want) {
++		t.Fatalf("commands arrived out of order:\n got: %#v\nwant: %#v", got, want)
++	}
++}
++
++func TestClient_PeerCloseRemainsObservableWhenControlConsumerIsBlocked(t *testing.T) {
++	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
++	peerClosed := make(chan struct{})
++	handler := func(w http.ResponseWriter, r *http.Request) {
++		conn, err := upgrader.Upgrade(w, r, nil)
++		if err != nil {
++			t.Errorf("upgrade: %v", err)
++			return
++		}
++
++		if _, _, err := conn.ReadMessage(); err != nil {
++			t.Errorf("read client/hello: %v", err)
++			return
++		}
++		if err := conn.WriteJSON(Message{
++			Type:    "server/hello",
++			Payload: ServerHello{ServerID: "srv", Name: "srv", Version: 1},
++		}); err != nil {
++			t.Errorf("write server/hello: %v", err)
++			return
++		}
++		if _, _, err := conn.ReadMessage(); err != nil {
++			t.Errorf("read client/state: %v", err)
++			return
++		}
++
++		for volume := 1; volume <= 25; volume++ {
++			command := PlayerCommand{Command: "volume", Volume: volume}
++			if err := conn.WriteJSON(Message{
++				Type:    "server/command",
++				Payload: ServerCommandMessage{Player: &command},
++			}); err != nil {
++				t.Errorf("write command %d: %v", volume, err)
++				return
++			}
++		}
++		_ = conn.WriteControl(
++			websocket.CloseMessage,
++			websocket.FormatCloseMessage(websocket.CloseNormalClosure, "done"),
++			time.Now().Add(time.Second),
++		)
++		_ = conn.Close()
++		close(peerClosed)
++	}
++
++	server := httptest.NewServer(http.HandlerFunc(handler))
++	defer server.Close()
++	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
++	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	client := NewClientFromConn(Config{
++		ClientID:       "blocked-consumer",
++		Name:           "Blocked Consumer",
++		Version:        1,
++		SupportedRoles: []string{"player@v1"},
++	}, conn)
++	defer client.Close()
++	if err := client.Start(); err != nil {
++		t.Fatalf("Start: %v", err)
++	}
++
++	select {
++	case <-peerClosed:
++	case <-time.After(2 * time.Second):
++		t.Fatal("server did not close the peer connection")
++	}
++	select {
++	case <-client.Done():
++	case <-time.After(500 * time.Millisecond):
++		t.Fatal("peer close was hidden behind blocked control-command backpressure")
++	}
++}
++
++func TestClient_ControlQueueOverflowClosesInsteadOfDroppingSilently(t *testing.T) {
++	client := NewClient(Config{ServerAddr: "localhost:0", ClientID: "t", Name: "t"})
++	defer client.Close()
++	for volume := 0; volume < maxPendingControlCommands+100; volume++ {
++		command := PlayerCommand{Command: "volume", Volume: volume}
++		data, err := json.Marshal(Message{
++			Type:    "server/command",
++			Payload: ServerCommandMessage{Player: &command},
++		})
++		if err != nil {
++			t.Fatalf("marshal command: %v", err)
++		}
++		client.handleJSONMessage(data)
++	}
++
++	select {
++	case <-client.Done():
++	case <-time.After(500 * time.Millisecond):
++		t.Fatal("overflow neither delivered commands nor closed the connection")
++	}
++}
++
++func TestClient_CloseWithGoodbyeIsBoundedBehindStalledWriter(t *testing.T) {
++	client := NewClient(Config{ServerAddr: "localhost:0", ClientID: "t", Name: "t"})
++	client.mu.Lock()
++	client.connected = true
++	client.mu.Unlock()
++
++	// Simulate another JSON write that never releases the write serializer.
++	client.writeMu.Lock()
++	returned := make(chan struct{})
++	started := time.Now()
++	go func() {
++		client.CloseWithGoodbye("shutdown", 25*time.Millisecond)
++		close(returned)
++	}()
++
++	select {
++	case <-returned:
++	case <-time.After(250 * time.Millisecond):
++		client.writeMu.Unlock()
++		t.Fatal("CloseWithGoodbye waited indefinitely behind a stalled writer")
++	}
++	if elapsed := time.Since(started); elapsed > 200*time.Millisecond {
++		client.writeMu.Unlock()
++		t.Fatalf("CloseWithGoodbye took %v; want a hard bound below 200ms", elapsed)
++	}
++	select {
++	case <-client.Done():
++	default:
++		client.writeMu.Unlock()
++		t.Fatal("bounded close returned without cancelling the client")
++	}
++	client.writeMu.Unlock()
++}
++
+ // TestBuildSupportedRoles_Default covers the old auto-built path. Keep this
+ // test lean; a table test for every permutation of the four V1 support
+ // fields is over-investment for what's essentially a handful of if
+@@ -245,6 +423,7 @@ func TestNewClientFromConn_HandshakeAndClose(t *testing.T) {
+ 	// Capture the roles the client advertises so we can assert the override
+ 	// plumbed through to the wire.
+ 	capturedHello := make(chan ClientHello, 1)
++	capturedState := make(chan ClientStateMessage, 1)
+ 
+ 	upgrader := websocket.Upgrader{
+ 		CheckOrigin: func(*http.Request) bool { return true },
+@@ -290,10 +469,22 @@ func TestNewClientFromConn_HandshakeAndClose(t *testing.T) {
+ 
+ 		// Read client/state (the library sends this immediately after
+ 		// a successful handshake — see handshake() in client.go).
+-		if _, _, err := conn.ReadMessage(); err != nil {
++		_, stateBytes, err := conn.ReadMessage()
++		if err != nil {
+ 			t.Errorf("read client/state: %v", err)
+ 			return
+ 		}
++		if err := json.Unmarshal(stateBytes, &envelope); err != nil {
++			t.Errorf("unmarshal client/state: %v", err)
++			return
++		}
++		payloadBytes, _ = json.Marshal(envelope.Payload)
++		var state ClientStateMessage
++		if err := json.Unmarshal(payloadBytes, &state); err != nil {
++			t.Errorf("decode client/state payload: %v", err)
++			return
++		}
++		capturedState <- state
+ 
+ 		// Hold the connection open briefly so the client's read loop has
+ 		// something to read, then close.
+@@ -335,6 +526,18 @@ func TestNewClientFromConn_HandshakeAndClose(t *testing.T) {
+ 		t.Fatal("server never captured a client/hello")
+ 	}
+ 
++	select {
++	case state := <-capturedState:
++		if state.Player == nil {
++			t.Fatal("initial client/state omitted player state")
++		}
++		if state.Player.Volume != 0 || state.Player.Muted {
++			t.Fatalf("default initial state = volume %d, muted %v; want fail-safe 0,false", state.Player.Volume, state.Player.Muted)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("server never captured a client/state")
++	}
++
+ 	// ServerHello() and RawServerHello() must return the handshake data
+ 	// after Start() completes. The test server above responds with a hello
+ 	// whose ServerID is "test-server" and Name is "Test Server", so both
+diff --git a/pkg/protocol/messages.go b/pkg/protocol/messages.go
+index 2819ab7..ec1137e 100644
+--- a/pkg/protocol/messages.go
++++ b/pkg/protocol/messages.go
+@@ -91,9 +91,9 @@ type ClientStateMessage struct {
+ 
+ // PlayerState reports the player's current state per spec
+ type PlayerState struct {
+-	State  string `json:"state"`            // "synchronized", "error", or "external_source"
+-	Volume int    `json:"volume,omitempty"` // 0-100, if volume command supported
+-	Muted  bool   `json:"muted,omitempty"`  // if mute command supported
++	State  string `json:"state"`  // "synchronized", "error", or "external_source"
++	Volume int    `json:"volume"` // 0-100, if volume command supported
++	Muted  bool   `json:"muted"`  // if mute command supported
+ }
+ 
+ // ServerCommandMessage is sent as server/command with role-specific objects
+diff --git a/pkg/protocol/messages_test.go b/pkg/protocol/messages_test.go
+index 01bfc5c..9a5ca3e 100644
+--- a/pkg/protocol/messages_test.go
++++ b/pkg/protocol/messages_test.go
+@@ -8,6 +8,23 @@ import (
+ 	"testing"
+ )
+ 
++func TestPlayerStateMarshalsExplicitZeroVolumeAndUnmuted(t *testing.T) {
++	data, err := json.Marshal(ClientStateMessage{Player: &PlayerState{
++		State:  "synchronized",
++		Volume: 0,
++		Muted:  false,
++	}})
++	if err != nil {
++		t.Fatalf("marshal: %v", err)
++	}
++	got := string(data)
++	for _, want := range []string{`"volume":0`, `"muted":false`} {
++		if !strings.Contains(got, want) {
++			t.Fatalf("safe zero-volume state omitted %s: %s", want, got)
++		}
++	}
++}
++
+ func TestControllerState_RepeatShuffleRoundTrip(t *testing.T) {
+ 	cs := ControllerState{
+ 		SupportedCommands: []string{"repeat_all", "shuffle"},
+diff --git a/pkg/sendspin/player.go b/pkg/sendspin/player.go
+index 07f6f1f..2513243 100644
+--- a/pkg/sendspin/player.go
++++ b/pkg/sendspin/player.go
+@@ -4,6 +4,7 @@ package sendspin
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"log"
+ 	"math/rand"
+@@ -42,8 +43,9 @@ type PlayerConfig struct {
+ 
+ 	PlayerName string
+ 
+-	// Volume is the initial volume (0-100)
++	// Volume and Muted are the initial state restored before connecting.
+ 	Volume int
++	Muted  bool
+ 
+ 	// BufferMs is the playback buffer size in milliseconds (default: 500)
+ 	BufferMs int
+@@ -94,6 +96,13 @@ type PlayerConfig struct {
+ 
+ 	OnError func(error)
+ 
++	// PersistVolumeState is called before a volume or mute change is applied or
++	// reported, so a restart cannot resurrect an older, potentially louder
++	// state after acknowledging a quieter one. Returning an error rejects the
++	// change. Calls are serialized with stream-start gain installation. A
++	// synchronous attempt to re-enter a volume API fails with ErrVolumeStateBusy.
++	PersistVolumeState func(volume int, muted bool) error
++
+ 	// Output overrides the default audio output backend.
+ 	// When nil, a malgo-backed output is created on stream start.
+ 	Output output.Output
+@@ -153,19 +162,24 @@ type PlayerStats struct {
+ // Player provides high-level audio playback from Sendspin servers.
+ // It composes a Receiver (connect/sync/decode/schedule) with an audio output backend.
+ type Player struct {
+-	config       PlayerConfig
+-	receiver     *Receiver
+-	output       output.Output
+-	state        PlayerState
+-	stateMu      stdsync.Mutex
+-	ctx          context.Context
+-	cancel       context.CancelFunc
+-	capsResolved bool // probe runs once at first Connect; reconnects reuse the cached caps
++	config                 PlayerConfig
++	receiver               *Receiver
++	output                 output.Output
++	state                  PlayerState
++	stateMu                stdsync.Mutex
++	volumeStateMu          stdsync.Mutex
++	volumeTransitionActive bool
++	volumeTransitionDone   chan struct{}
++	volumeStateVersion     uint64
++	stateReportMu          stdsync.Mutex
++	ctx                    context.Context
++	cancel                 context.CancelFunc
++	capsResolved           bool // probe runs once at first Connect; reconnects reuse the cached caps
+ }
+ 
+ func NewPlayer(config PlayerConfig) (*Player, error) {
+-	if config.Volume == 0 {
+-		config.Volume = 100
++	if config.Volume < 0 || config.Volume > 100 {
++		return nil, fmt.Errorf("volume must be between 0 and 100, got %d", config.Volume)
+ 	}
+ 	if config.BufferMs == 0 {
+ 		config.BufferMs = 500
+@@ -192,7 +206,7 @@ func NewPlayer(config PlayerConfig) (*Player, error) {
+ 		state: PlayerState{
+ 			State:     "idle",
+ 			Volume:    config.Volume,
+-			Muted:     false,
++			Muted:     config.Muted,
+ 			Connected: false,
+ 		},
+ 	}, nil
+@@ -209,9 +223,23 @@ func (p *Player) Connect() error {
+ 
+ 	p.stateMu.Lock()
+ 	p.receiver = recv
+-	p.state.Connected = true
++	p.state.Connected = false
+ 	p.stateMu.Unlock()
+ 
++	// Re-send the current state after installing the receiver. The handshake
++	// provider minimizes staleness; this serialized final report closes the
++	// remaining race with a local change during Connect.
++	if err := p.sendStateSerialized(); err != nil {
++		recv.Close()
++		p.stateMu.Lock()
++		p.receiver = nil
++		p.stateMu.Unlock()
++		return fmt.Errorf("report current state after connect: %w", err)
++	}
++
++	p.stateMu.Lock()
++	p.state.Connected = true
++	p.stateMu.Unlock()
+ 	p.notifyStateChange()
+ 
+ 	go p.consumeAudio(recv)
+@@ -241,12 +269,25 @@ func (p *Player) buildReceiver(addr string) (*Receiver, error) {
+ 		OnStreamStart:  p.onStreamStart,
+ 		OnStreamEnd:    p.onStreamEnd,
+ 		OnError:        p.config.OnError,
++		InitialPlayerStateProvider: func() protocol.PlayerState {
++			p.stateMu.Lock()
++			defer p.stateMu.Unlock()
++			return protocol.PlayerState{
++				State:  "synchronized",
++				Volume: p.state.Volume,
++				Muted:  p.state.Muted,
++			}
++		},
+ 		OnCommand: func(cmd protocol.PlayerCommand) {
++			var err error
+ 			switch cmd.Command {
+ 			case "volume":
+-				p.SetVolume(cmd.Volume)
++				err = p.SetVolume(cmd.Volume)
+ 			case "mute":
+-				p.Mute(cmd.Mute)
++				err = p.Mute(cmd.Mute)
++			}
++			if err != nil {
++				p.notifyError(fmt.Errorf("reject %s command: %w", cmd.Command, err))
+ 			}
+ 		},
+ 	})
+@@ -327,9 +368,20 @@ func (p *Player) runReconnectLoop(initial *Receiver) {
+ 
+ 		p.stateMu.Lock()
+ 		p.receiver = current
+-		p.state.Connected = true
++		p.state.Connected = false
+ 		p.stateMu.Unlock()
++		if err := p.sendStateSerialized(); err != nil {
++			p.notifyError(fmt.Errorf("report current state after reconnect: %w", err))
++			current.Close()
++			p.stateMu.Lock()
++			p.receiver = nil
++			p.stateMu.Unlock()
++			continue
++		}
+ 
++		p.stateMu.Lock()
++		p.state.Connected = true
++		p.stateMu.Unlock()
+ 		p.notifyStateChange()
+ 
+ 		go p.consumeAudio(current)
+@@ -408,18 +460,22 @@ func (p *Player) onStreamStart(format audio.Format) {
+ 		return
+ 	}
+ 
++	// Wait only for persistence/state commit, then release the transition before
++	// invoking the output. Version reconciliation prevents a stale stream-start
++	// snapshot from overwriting a newer control change.
++	p.waitBeginVolumeTransition()
+ 	p.stateMu.Lock()
+-	vol := p.state.Volume
+-	mut := p.state.Muted
++	volume := p.state.Volume
++	muted := p.state.Muted
++	version := p.volumeStateVersion
+ 	p.state.Codec = format.Codec
+ 	p.state.SampleRate = format.SampleRate
+ 	p.state.Channels = format.Channels
+ 	p.state.BitDepth = format.BitDepth
+ 	p.state.State = "playing"
+ 	p.stateMu.Unlock()
+-
+-	o.SetVolume(vol)
+-	o.SetMuted(mut)
++	p.endVolumeTransition()
++	p.applyOutputVolumeStateConsistent(o, volume, muted, version)
+ 	p.notifyStateChange()
+ }
+ 
+@@ -493,64 +549,191 @@ func (p *Player) Stop() error {
+ 	return p.sendState()
+ }
+ 
+-// SetVolume sets the volume (0-100)
++var ErrVolumeStateBusy = errors.New("volume state transition already in progress")
++
++func (p *Player) tryBeginVolumeTransition() error {
++	p.volumeStateMu.Lock()
++	defer p.volumeStateMu.Unlock()
++	if p.volumeTransitionActive {
++		return ErrVolumeStateBusy
++	}
++	p.volumeTransitionActive = true
++	p.volumeTransitionDone = make(chan struct{})
++	return nil
++}
++
++func (p *Player) waitBeginVolumeTransition() {
++	for {
++		p.volumeStateMu.Lock()
++		if !p.volumeTransitionActive {
++			p.volumeTransitionActive = true
++			p.volumeTransitionDone = make(chan struct{})
++			p.volumeStateMu.Unlock()
++			return
++		}
++		done := p.volumeTransitionDone
++		p.volumeStateMu.Unlock()
++		<-done
++	}
++}
++
++func (p *Player) endVolumeTransition() {
++	p.volumeStateMu.Lock()
++	done := p.volumeTransitionDone
++	p.volumeTransitionActive = false
++	p.volumeTransitionDone = nil
++	if done != nil {
++		close(done)
++	}
++	p.volumeStateMu.Unlock()
++}
++
++// SetVolume sets the volume (0-100). Volume commands received while muted are
++// ignored so a server's conventional volume=0 companion command cannot erase
++// the level that should be restored on unmute.
+ func (p *Player) SetVolume(volume int) error {
+-	if volume < 0 {
+-		volume = 0
++	if volume < 0 || volume > 100 {
++		return fmt.Errorf("volume must be between 0 and 100, got %d", volume)
+ 	}
+-	if volume > 100 {
+-		volume = 100
++	if err := p.tryBeginVolumeTransition(); err != nil {
++		return err
+ 	}
++
+ 	p.stateMu.Lock()
+ 	muted := p.state.Muted
+-	if !muted {
+-		p.state.Volume = volume
+-	}
+-	o := p.output
+-	r := p.receiver
+-	connected := p.state.Connected
++	currentVolume := p.state.Volume
+ 	p.stateMu.Unlock()
+-
+-	// While muted the volume change is ignored for state and output alike;
+-	// applying it to only one of them would leave the output gain diverging
+-	// from the volume the server displays (silent audio after unmute).
+-	if o != nil && !muted {
+-		o.SetVolume(volume)
++	if muted || currentVolume == volume {
++		p.endVolumeTransition()
++		return nil
++	}
++	changed, o, version, err := p.commitVolumeState(volume, muted)
++	p.endVolumeTransition()
++	if err != nil {
++		return err
+ 	}
++	p.applyOutputVolumeStateConsistent(o, volume, muted, version)
++	p.reportVolumeStateChange(changed)
++	return nil
++}
+ 
+-	if r != nil && connected {
+-		p.sendState()
++// SetVolumeState atomically applies a paired volume/mute state. It is used by
++// controls that change both values together so they cannot briefly unmute at
++// a stale gain or persist two inconsistent intermediate states.
++func (p *Player) SetVolumeState(volume int, muted bool) error {
++	if volume < 0 || volume > 100 {
++		return fmt.Errorf("volume must be between 0 and 100, got %d", volume)
++	}
++	if err := p.tryBeginVolumeTransition(); err != nil {
++		return err
+ 	}
+ 
+-	p.notifyStateChange()
++	changed, o, version, err := p.commitVolumeState(volume, muted)
++	p.endVolumeTransition()
++	if err != nil {
++		return err
++	}
++	p.applyOutputVolumeStateConsistent(o, volume, muted, version)
++	p.reportVolumeStateChange(changed)
+ 	return nil
+ }
+ 
+ func (p *Player) Mute(muted bool) error {
++	if err := p.tryBeginVolumeTransition(); err != nil {
++		return err
++	}
+ 	p.stateMu.Lock()
+-	p.state.Muted = muted
+-	vol := p.state.Volume
++	volume := p.state.Volume
++	p.stateMu.Unlock()
++	changed, o, version, err := p.commitVolumeState(volume, muted)
++	p.endVolumeTransition()
++	if err != nil {
++		return err
++	}
++	p.applyOutputVolumeStateConsistent(o, volume, muted, version)
++	p.reportVolumeStateChange(changed)
++	return nil
++}
++
++// commitVolumeState persists and commits one complete transition while the
++// caller owns the transition flag. No mutex is held while persistence runs.
++func (p *Player) commitVolumeState(volume int, muted bool) (bool, output.Output, uint64, error) {
++	p.stateMu.Lock()
++	currentVolume := p.state.Volume
++	currentMuted := p.state.Muted
+ 	o := p.output
+-	r := p.receiver
+-	connected := p.state.Connected
++	version := p.volumeStateVersion
+ 	p.stateMu.Unlock()
++	if currentVolume == volume && currentMuted == muted {
++		return false, o, version, nil
++	}
+ 
+-	if o != nil {
+-		o.SetMuted(muted)
+-		if !muted {
+-			// Resync the output gain with the stored volume on unmute:
+-			// SetVolume drops volume changes that arrive while muted, so
+-			// the output may hold a stale value.
+-			o.SetVolume(vol)
++	if p.config.PersistVolumeState != nil {
++		if err := p.config.PersistVolumeState(volume, muted); err != nil {
++			return false, o, version, fmt.Errorf("persist volume state before applying change: %w", err)
+ 		}
+ 	}
+ 
+-	if r != nil && connected {
+-		p.sendState()
++	p.stateMu.Lock()
++	p.state.Volume = volume
++	p.state.Muted = muted
++	p.volumeStateVersion++
++	version = p.volumeStateVersion
++	o = p.output
++	p.stateMu.Unlock()
++	return true, o, version, nil
++}
++
++// applyOutputVolumeState uses an order that is fail-safe at both edges:
++// muting happens before a gain change; unmuting happens only after the desired
++// gain is installed.
++func applyOutputVolumeState(o output.Output, volume int, muted bool) {
++	if o == nil {
++		return
++	}
++	if paired, ok := o.(output.VolumeStateSetter); ok {
++		paired.SetVolumeState(volume, muted)
++		return
++	}
++	if muted {
++		o.SetMuted(true)
++		o.SetVolume(volume)
++		return
++	}
++	o.SetVolume(volume)
++	o.SetMuted(false)
++}
++
++// applyOutputVolumeStateConsistent invokes no external code under a Player
++// mutex. If an output setter synchronously re-enters Player and commits a newer
++// state, the version check reapplies that newer state before returning.
++func (p *Player) applyOutputVolumeStateConsistent(o output.Output, volume int, muted bool, version uint64) {
++	for o != nil {
++		applyOutputVolumeState(o, volume, muted)
++
++		p.stateMu.Lock()
++		if p.volumeStateVersion == version {
++			p.stateMu.Unlock()
++			return
++		}
++		o = p.output
++		volume = p.state.Volume
++		muted = p.state.Muted
++		version = p.volumeStateVersion
++		p.stateMu.Unlock()
+ 	}
++}
+ 
++// reportVolumeStateChange deliberately runs after volumeStateMu is released;
++// network and user callbacks may synchronously call back into Player.
++func (p *Player) reportVolumeStateChange(changed bool) {
++	if !changed {
++		return
++	}
++	if err := p.sendStateSerialized(); err != nil {
++		p.notifyError(fmt.Errorf("report volume state: %w", err))
++	}
+ 	p.notifyStateChange()
+-	return nil
+ }
+ 
+ func (p *Player) Status() PlayerState {
+@@ -663,12 +846,18 @@ func (p *Player) RequestFormat(req FormatRequest) error {
+ func (p *Player) EnterExternalSource() error {
+ 	p.stateMu.Lock()
+ 	r := p.receiver
++	volume := p.state.Volume
++	muted := p.state.Muted
+ 	p.stateMu.Unlock()
+ 
+ 	if r == nil || r.client == nil {
+ 		return fmt.Errorf("not connected")
+ 	}
+-	if err := r.client.SendState(protocol.PlayerState{State: "external_source"}); err != nil {
++	if err := r.client.SendState(protocol.PlayerState{
++		State:  "external_source",
++		Volume: volume,
++		Muted:  muted,
++	}); err != nil {
+ 		return err
+ 	}
+ 	p.stateMu.Lock()
+@@ -701,6 +890,12 @@ func (p *Player) ExitExternalSource() error {
+ 
+ }
+ 
++func (p *Player) sendStateSerialized() error {
++	p.stateReportMu.Lock()
++	defer p.stateReportMu.Unlock()
++	return p.sendState()
++}
++
+ func (p *Player) sendState() error {
+ 	p.stateMu.Lock()
+ 	r := p.receiver
+diff --git a/pkg/sendspin/player_test.go b/pkg/sendspin/player_test.go
+index 58ad894..d16cb29 100644
+--- a/pkg/sendspin/player_test.go
++++ b/pkg/sendspin/player_test.go
+@@ -4,8 +4,14 @@ package sendspin
+ 
+ import (
+ 	"context"
++	"errors"
++	"fmt"
++	"sync"
+ 	"testing"
+ 	"time"
++
++	"github.com/Sendspin/sendspin-go/pkg/audio"
++	"github.com/Sendspin/sendspin-go/pkg/protocol"
+ )
+ 
+ // TestPlayer_RequestFormatNotConnected guards #127: RequestFormat must fail
+@@ -59,6 +65,20 @@ func TestNewPlayer_Defaults(t *testing.T) {
+ 	}
+ }
+ 
++func TestNewPlayer_AllowsZeroVolume(t *testing.T) {
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Safe Startup Player",
++		Volume:     0,
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++	if got := player.Status().Volume; got != 0 {
++		t.Fatalf("zero-volume startup became %d, want 0", got)
++	}
++}
++
+ func TestNewPlayer_ProcessCallbackStored(t *testing.T) {
+ 	player, _ := NewPlayer(PlayerConfig{
+ 		ServerAddr:      "localhost:8927",
+@@ -293,6 +313,177 @@ func TestPlayer_EnsureCapsResolved_RunsOnce(t *testing.T) {
+ 	}
+ }
+ 
++func TestPlayerConnectReportsConfiguredVolume(t *testing.T) {
++	server, err := NewServer(ServerConfig{
++		Port:   0,
++		Name:   "Initial Volume Test Server",
++		Source: NewTestTone(48000, 2),
++	})
++	if err != nil {
++		t.Fatalf("NewServer: %v", err)
++	}
++
++	events, unsubscribe := server.Group().Subscribe()
++	defer unsubscribe()
++
++	errChan := make(chan error, 1)
++	go func() { errChan <- server.Start() }()
++	defer func() {
++		server.Stop()
++		select {
++		case <-errChan:
++		case <-time.After(5 * time.Second):
++			t.Error("server stop timeout")
++		}
++	}()
++
++	port := waitForServerPort(t, server)
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr:    fmt.Sprintf("localhost:%d", port),
++		PlayerName:    "Initial Volume Test Player",
++		ClientID:      "initial-volume-test-player",
++		Volume:        37,
++		MaxSampleRate: 48000,
++		MaxBitDepth:   16,
++		Output:        &fakeVolumeOutput{},
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++	defer player.Close()
++
++	if err := player.Connect(); err != nil {
++		t.Fatalf("Player.Connect: %v", err)
++	}
++
++	deadline := time.After(3 * time.Second)
++	for {
++		select {
++		case event := <-events:
++			state, ok := event.(ClientStateChangedEvent)
++			if !ok {
++				continue
++			}
++			if state.Volume != 37 {
++				t.Fatalf("initial client/state volume = %d, want configured volume 37", state.Volume)
++			}
++			return
++		case <-deadline:
++			t.Fatal("timed out waiting for initial client/state")
++		}
++	}
++}
++
++func TestPlayer_CommandBurstPersistsAndAcknowledgesEveryTransition(t *testing.T) {
++	server, err := NewServer(ServerConfig{
++		Port:   0,
++		Name:   "Control Burst Test Server",
++		Source: NewTestTone(48000, 2),
++	})
++	if err != nil {
++		t.Fatalf("NewServer: %v", err)
++	}
++	events, unsubscribe := server.Group().Subscribe()
++	defer unsubscribe()
++	errChan := make(chan error, 1)
++	go func() { errChan <- server.Start() }()
++	defer func() {
++		server.Stop()
++		select {
++		case <-errChan:
++		case <-time.After(5 * time.Second):
++			t.Error("server stop timeout")
++		}
++	}()
++
++	persisted := make(chan protocol.PlayerState, 25)
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr:    fmt.Sprintf("localhost:%d", waitForServerPort(t, server)),
++		PlayerName:    "Control Burst Test Player",
++		ClientID:      "control-burst-test-player",
++		Volume:        0,
++		MaxSampleRate: 48000,
++		MaxBitDepth:   16,
++		Output:        &fakeVolumeOutput{},
++		PersistVolumeState: func(volume int, muted bool) error {
++			// Make command handling slow enough to saturate the ten-slot
++			// protocol queue while the server writes the burst.
++			time.Sleep(10 * time.Millisecond)
++			persisted <- protocol.PlayerState{Volume: volume, Muted: muted}
++			return nil
++		},
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++	defer player.Close()
++	if err := player.Connect(); err != nil {
++		t.Fatalf("Player.Connect: %v", err)
++	}
++
++	var serverClient *ServerClient
++	joinDeadline := time.After(3 * time.Second)
++	for serverClient == nil {
++		select {
++		case event := <-events:
++			if joined, ok := event.(ClientJoinedEvent); ok {
++				serverClient = joined.Client
++			}
++		case <-joinDeadline:
++			t.Fatal("timed out waiting for player join")
++		}
++	}
++
++	commands := make([]protocol.PlayerCommand, 0, 25)
++	wantStates := make([]protocol.PlayerState, 0, 25)
++	for volume := 1; volume <= 24; volume++ {
++		commands = append(commands, protocol.PlayerCommand{Command: "volume", Volume: volume})
++		wantStates = append(wantStates, protocol.PlayerState{Volume: volume})
++	}
++	commands = append(commands, protocol.PlayerCommand{Command: "mute", Mute: true})
++	wantStates = append(wantStates, protocol.PlayerState{Volume: 24, Muted: true})
++	for _, command := range commands {
++		command := command
++		if err := serverClient.Send("server/command", protocol.ServerCommandMessage{Player: &command}); err != nil {
++			t.Fatalf("send %s command: %v", command.Command, err)
++		}
++	}
++
++	persistDeadline := time.After(5 * time.Second)
++	for i, want := range wantStates {
++		select {
++		case got := <-persisted:
++			if got.Volume != want.Volume || got.Muted != want.Muted {
++				t.Fatalf("persisted transition %d = (%d,%v), want (%d,%v)",
++					i, got.Volume, got.Muted, want.Volume, want.Muted)
++			}
++		case <-persistDeadline:
++			t.Fatalf("persisted only %d/%d command transitions", i, len(wantStates))
++		}
++	}
++
++	ackDeadline := time.After(5 * time.Second)
++	for i := 0; i < len(wantStates); {
++		select {
++		case event := <-events:
++			state, ok := event.(ClientStateChangedEvent)
++			if !ok {
++				continue
++			}
++			want := wantStates[i]
++			if state.Volume == want.Volume && state.Muted == want.Muted {
++				i++
++			}
++		case <-ackDeadline:
++			t.Fatalf("server acknowledged only %d/%d command transitions", i, len(wantStates))
++		}
++	}
++	if serverClient.Volume() != 24 || !serverClient.Muted() {
++		t.Fatalf("final server state = (%d,%v), want (24,true)",
++			serverClient.Volume(), serverClient.Muted())
++	}
++}
++
+ func TestPlayer_MutePreservesVolume(t *testing.T) {
+ 	player, _ := NewPlayer(PlayerConfig{
+ 		ServerAddr: "localhost:8927",
+@@ -324,6 +515,156 @@ func (f *fakeVolumeOutput) SetVolume(v int)                               { f.vo
+ func (f *fakeVolumeOutput) SetMuted(m bool)                               { f.muted = m }
+ func (f *fakeVolumeOutput) Close() error                                  { return nil }
+ 
++type pairedVolumeOutput struct {
++	volume        int
++	muted         bool
++	pairedCalls   int
++	separateCalls int
++}
++
++func (f *pairedVolumeOutput) Open(sampleRate, channels, bitDepth int) error { return nil }
++func (f *pairedVolumeOutput) Write(samples []int32) error                   { return nil }
++func (f *pairedVolumeOutput) Close() error                                  { return nil }
++func (f *pairedVolumeOutput) SetVolume(volume int) {
++	f.separateCalls++
++	f.volume = volume
++}
++func (f *pairedVolumeOutput) SetMuted(muted bool) {
++	f.separateCalls++
++	f.muted = muted
++}
++func (f *pairedVolumeOutput) SetVolumeState(volume int, muted bool) {
++	f.pairedCalls++
++	f.volume = volume
++	f.muted = muted
++}
++
++func TestApplyOutputVolumeStateUsesAtomicPairWhenSupported(t *testing.T) {
++	out := &pairedVolumeOutput{}
++	applyOutputVolumeState(out, 37, false)
++	if out.pairedCalls != 1 || out.separateCalls != 0 {
++		t.Fatalf("paired calls=%d separate calls=%d, want 1 and 0", out.pairedCalls, out.separateCalls)
++	}
++	if out.volume != 37 || out.muted {
++		t.Fatalf("output state = (%d, %v), want (37, false)", out.volume, out.muted)
++	}
++}
++
++type reentrantPairedOutput struct {
++	player    *Player
++	reentered bool
++	nestedErr error
++	volume    int
++	muted     bool
++}
++
++func (f *reentrantPairedOutput) Open(sampleRate, channels, bitDepth int) error { return nil }
++func (f *reentrantPairedOutput) Write(samples []int32) error                   { return nil }
++func (f *reentrantPairedOutput) Close() error                                  { return nil }
++func (f *reentrantPairedOutput) SetVolume(volume int)                          { f.volume = volume }
++func (f *reentrantPairedOutput) SetMuted(muted bool)                           { f.muted = muted }
++func (f *reentrantPairedOutput) SetVolumeState(volume int, muted bool) {
++	if !f.reentered {
++		f.reentered = true
++		f.nestedErr = f.player.Mute(true)
++	}
++	// Deliberately publish the outer state after re-entry. Player's version
++	// reconciliation must correct this stale write before returning.
++	f.volume = volume
++	f.muted = muted
++}
++
++func TestPlayer_OutputReentryConvergesToNewestStateWithoutDeadlock(t *testing.T) {
++	out := &reentrantPairedOutput{}
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Reentrant Output Player",
++		Volume:     20,
++		Output:     out,
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++	out.player = player
++
++	done := make(chan error, 1)
++	go func() { done <- player.SetVolume(10) }()
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("SetVolume: %v", err)
++		}
++	case <-time.After(500 * time.Millisecond):
++		t.Fatal("SetVolume deadlocked when output re-entered Mute")
++	}
++	if out.nestedErr != nil {
++		t.Fatalf("reentrant Mute: %v", out.nestedErr)
++	}
++	state := player.Status()
++	if state.Volume != 10 || !state.Muted || out.volume != 10 || !out.muted {
++		t.Fatalf("player/output diverged: state=(%d,%v) output=(%d,%v)", state.Volume, state.Muted, out.volume, out.muted)
++	}
++}
++
++func TestPlayer_SetVolumeRejectsChangeWhenPersistenceFails(t *testing.T) {
++	out := &fakeVolumeOutput{volume: 40}
++	var attemptedVolume int
++	var attemptedMuted bool
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Safe Persistence Player",
++		Volume:     40,
++		Output:     out,
++		PersistVolumeState: func(volume int, muted bool) error {
++			attemptedVolume = volume
++			attemptedMuted = muted
++			return errors.New("disk full")
++		},
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++
++	if err := player.SetVolume(10); err == nil {
++		t.Fatal("SetVolume succeeded despite persistence failure")
++	}
++	if attemptedVolume != 10 || attemptedMuted {
++		t.Fatalf("persistence attempt = (%d, %v), want (10, false)", attemptedVolume, attemptedMuted)
++	}
++	if got := player.Status().Volume; got != 40 {
++		t.Fatalf("stored volume changed to %d after persistence failure, want 40", got)
++	}
++	if out.volume != 40 {
++		t.Fatalf("output volume changed to %d after persistence failure, want 40", out.volume)
++	}
++}
++
++func TestPlayer_MuteRejectsChangeWhenPersistenceFails(t *testing.T) {
++	out := &fakeVolumeOutput{volume: 40}
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Safe Persistence Player",
++		Volume:     40,
++		Output:     out,
++		PersistVolumeState: func(volume int, muted bool) error {
++			return errors.New("read-only filesystem")
++		},
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++
++	if err := player.Mute(true); err == nil {
++		t.Fatal("Mute succeeded despite persistence failure")
++	}
++	if player.Status().Muted {
++		t.Fatal("stored mute state changed after persistence failure")
++	}
++	if out.muted {
++		t.Fatal("output muted state changed after persistence failure")
++	}
++}
++
+ // A volume command arriving while muted (Music Assistant sends volume 0
+ // alongside mute) must not desync the output gain from the stored volume:
+ // the output multiplier is (volume/100)^1.5 independent of mute, so a stale
+@@ -355,3 +696,209 @@ func TestPlayer_SetVolumeWhileMuted_OutputStaysInSync(t *testing.T) {
+ 		t.Error("output still muted after unmute")
+ 	}
+ }
++
++type blockingFirstVolumeOutput struct {
++	mu           sync.Mutex
++	volume       int
++	muted        bool
++	firstCall    chan struct{}
++	releaseFirst chan struct{}
++	once         sync.Once
++}
++
++func (f *blockingFirstVolumeOutput) Open(sampleRate, channels, bitDepth int) error { return nil }
++func (f *blockingFirstVolumeOutput) Write(samples []int32) error                   { return nil }
++func (f *blockingFirstVolumeOutput) Close() error                                  { return nil }
++func (f *blockingFirstVolumeOutput) SetVolume(volume int) {
++	blocked := false
++	f.once.Do(func() {
++		blocked = true
++		close(f.firstCall)
++	})
++	if blocked {
++		<-f.releaseFirst
++	}
++	f.mu.Lock()
++	f.volume = volume
++	f.mu.Unlock()
++}
++func (f *blockingFirstVolumeOutput) SetMuted(muted bool) {
++	f.mu.Lock()
++	f.muted = muted
++	f.mu.Unlock()
++}
++func (f *blockingFirstVolumeOutput) currentVolume() int {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return f.volume
++}
++
++func TestPlayer_StreamStartCannotOverwriteConcurrentQuieterVolume(t *testing.T) {
++	out := &blockingFirstVolumeOutput{
++		volume:       100,
++		firstCall:    make(chan struct{}),
++		releaseFirst: make(chan struct{}),
++	}
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Concurrent Volume Player",
++		Volume:     100,
++		Output:     out,
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++
++	streamDone := make(chan struct{})
++	go func() {
++		player.onStreamStart(audio.Format{Codec: "pcm", SampleRate: 48000, Channels: 2, BitDepth: 16})
++		close(streamDone)
++	}()
++	<-out.firstCall
++
++	volumeDone := make(chan error, 1)
++	go func() { volumeDone <- player.SetVolume(10) }()
++
++	var volumeErr error
++	select {
++	case volumeErr = <-volumeDone:
++		// The unsafe implementation lets the quieter command overtake the
++		// blocked stream-start write. Release that stale write only after the
++		// command returned so the final-value assertion catches the overwrite.
++		close(out.releaseFirst)
++	case <-time.After(100 * time.Millisecond):
++		// The serialized implementation blocks the command behind stream start.
++		close(out.releaseFirst)
++		volumeErr = <-volumeDone
++	}
++	if volumeErr != nil {
++		t.Fatalf("SetVolume: %v", volumeErr)
++	}
++	<-streamDone
++
++	if got := out.currentVolume(); got != 10 {
++		t.Fatalf("output volume = %d after concurrent quieter change, want 10", got)
++	}
++}
++
++func TestPlayer_SetVolumeRejectsOutOfRangeCommands(t *testing.T) {
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Range Validation Player",
++		Volume:     20,
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++	for _, volume := range []int{-1, 101} {
++		if err := player.SetVolume(volume); err == nil {
++			t.Fatalf("SetVolume(%d) succeeded, want rejection", volume)
++		}
++		if got := player.Status().Volume; got != 20 {
++			t.Fatalf("SetVolume(%d) changed volume to %d", volume, got)
++		}
++	}
++}
++
++func TestPlayer_SetVolumeStateRejectsWholePairWhenPersistenceFails(t *testing.T) {
++	out := &fakeVolumeOutput{volume: 20}
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Paired Persistence Failure Player",
++		Volume:     20,
++		Output:     out,
++		PersistVolumeState: func(int, bool) error {
++			return errors.New("disk full")
++		},
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++	if err := player.SetVolumeState(90, true); err == nil {
++		t.Fatal("SetVolumeState succeeded despite persistence failure")
++	}
++	state := player.Status()
++	if state.Volume != 20 || state.Muted {
++		t.Fatalf("state changed after rejected pair: %+v", state)
++	}
++	if out.volume != 20 || out.muted {
++		t.Fatalf("output changed after rejected pair: volume=%d muted=%v", out.volume, out.muted)
++	}
++}
++
++func TestPlayer_StateCallbackCanReenterVolumeAPI(t *testing.T) {
++	var player *Player
++	reentered := false
++	var callbackErr error
++	var err error
++	player, err = NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Reentrant State Callback Player",
++		Volume:     20,
++		OnStateChange: func(state PlayerState) {
++			if state.Volume == 10 && !reentered {
++				reentered = true
++				callbackErr = player.Mute(true)
++			}
++		},
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++	done := make(chan error, 1)
++	go func() { done <- player.SetVolume(10) }()
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("SetVolume: %v", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("SetVolume deadlocked when OnStateChange re-entered Mute")
++	}
++	if callbackErr != nil {
++		t.Fatalf("reentrant Mute: %v", callbackErr)
++	}
++	state := player.Status()
++	if state.Volume != 10 || !state.Muted {
++		t.Fatalf("reentrant final state = %+v, want volume 10 muted", state)
++	}
++}
++
++func TestPlayer_PersistenceCallbackReentryFailsClosedWithoutDeadlock(t *testing.T) {
++	var player *Player
++	var nestedErr error
++	var once sync.Once
++	var err error
++	player, err = NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Reentrant Persistence Player",
++		Volume:     20,
++		PersistVolumeState: func(volume int, muted bool) error {
++			once.Do(func() {
++				nestedErr = player.Mute(true)
++			})
++			return nil
++		},
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++
++	done := make(chan error, 1)
++	go func() { done <- player.SetVolume(10) }()
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("outer SetVolume: %v", err)
++		}
++	case <-time.After(500 * time.Millisecond):
++		t.Fatal("SetVolume deadlocked when persistence callback re-entered Mute")
++	}
++	if nestedErr == nil {
++		t.Fatal("reentrant Mute unexpectedly succeeded during active persistence")
++	}
++	state := player.Status()
++	if state.Volume != 10 || state.Muted {
++		t.Fatalf("state after rejected reentry = (%d, %v), want (10, false)", state.Volume, state.Muted)
++	}
++}
+diff --git a/pkg/sendspin/receiver.go b/pkg/sendspin/receiver.go
+index 3143860..ac7aa24 100644
+--- a/pkg/sendspin/receiver.go
++++ b/pkg/sendspin/receiver.go
+@@ -30,6 +30,9 @@ const (
+ // to drain pending updates whose server timestamp has elapsed.
+ const metadataApplyTickInterval = 100 * time.Millisecond
+ 
++// receiverGoodbyeTimeout bounds advisory shutdown I/O before forced close.
++const receiverGoodbyeTimeout = 250 * time.Millisecond
++
+ type ReceiverConfig struct {
+ 	ServerAddr     string
+ 	PlayerName     string
+@@ -42,14 +45,16 @@ type ReceiverConfig struct {
+ 	// MaxBitDepth caps the highest BitDepth advertised to the server.  0 = no cap.
+ 	MaxBitDepth int
+ 	// ClientID is the already-resolved client_id to advertise in client/hello.
+-	ClientID       string
+-	DeviceInfo     DeviceInfo
+-	DecoderFactory func(audio.Format) (decode.Decoder, error)
+-	OnMetadata     func(Metadata)
+-	OnStreamStart  func(audio.Format)
+-	OnStreamEnd    func()
+-	OnError        func(error)
+-	OnCommand      func(protocol.PlayerCommand)
++	ClientID                   string
++	DeviceInfo                 DeviceInfo
++	DecoderFactory             func(audio.Format) (decode.Decoder, error)
++	OnMetadata                 func(Metadata)
++	OnStreamStart              func(audio.Format)
++	OnStreamEnd                func()
++	OnError                    func(error)
++	OnCommand                  func(protocol.PlayerCommand)
++	InitialPlayerState         *protocol.PlayerState
++	InitialPlayerStateProvider func() protocol.PlayerState
+ }
+ 
+ type ReceiverStats struct {
+@@ -190,11 +195,12 @@ func (r *Receiver) Connect() error {
+ 			BufferCapacity:    r.config.BufferCapacity,
+ 			SupportedCommands: []string{"volume", "mute"},
+ 		},
+-		ArtworkV1Support: &protocol.ArtworkV1Support{
+-			Channels: []protocol.ArtworkChannel{
+-				{Source: "album", Format: "jpeg", MediaWidth: 600, MediaHeight: 600},
+-			},
+-		},
++		InitialPlayerState:         r.config.InitialPlayerState,
++		InitialPlayerStateProvider: r.config.InitialPlayerStateProvider,
++		// Artwork is intentionally not advertised: protocol.Client can route
++		// artwork chunks, but Receiver has no consumer or callback for them.
++		// Advertising the role would fill ArtworkChunks after ten images and
++		// block the shared WebSocket read loop, including time-sync responses.
+ 	}
+ 
+ 	r.client = protocol.NewClient(clientConfig)
+@@ -763,14 +769,12 @@ func (r *Receiver) notifyError(err error) {
+ }
+ 
+ func (r *Receiver) Close() error {
+-	if r.client != nil {
+-		r.client.SendGoodbye("shutdown")
+-	}
+-
++	// Stop application consumers first, then give the advisory Goodbye a short
++	// best-effort window. Client close is independent of a stalled writer.
+ 	r.cancel()
+ 
+ 	if r.client != nil {
+-		r.client.Close()
++		r.client.CloseWithGoodbye("shutdown", receiverGoodbyeTimeout)
+ 	}
+ 
+ 	r.streamMu.Lock()
+diff --git a/pkg/sendspin/receiver_hello_integration_test.go b/pkg/sendspin/receiver_hello_integration_test.go
+index 42539ee..6005477 100644
+--- a/pkg/sendspin/receiver_hello_integration_test.go
++++ b/pkg/sendspin/receiver_hello_integration_test.go
+@@ -9,13 +9,12 @@ import (
+ 	"time"
+ )
+ 
+-// TestReceiver_DoesNotAdvertiseVisualizer connects a real Receiver to a real
+-// Server and asserts the advertised role list excludes visualizer@v1. The
+-// receiver implements no visualizer behavior, and advertising a stale
+-// visualizer support struct breaks the handshake against spec-current servers
+-// (e.g. Music Assistant 2.9.0's aiosendspin requires fields the Go struct does
+-// not send, so the whole client/hello fails to parse). See issue #136.
+-func TestReceiver_DoesNotAdvertiseVisualizer(t *testing.T) {
++// TestReceiver_DoesNotAdvertiseUnconsumedRoles connects a real Receiver to a
++// real Server and asserts the advertised role list excludes roles for which the
++// receiver has no consumer. Visualizer support breaks the handshake against
++// spec-current servers, while artwork eventually fills the protocol channel
++// and blocks the WebSocket read loop across track changes.
++func TestReceiver_DoesNotAdvertiseUnconsumedRoles(t *testing.T) {
+ 	server, err := NewServer(ServerConfig{
+ 		Port:   0,
+ 		Name:   "Hello Roles Test Server",
+@@ -80,6 +79,11 @@ func TestReceiver_DoesNotAdvertiseVisualizer(t *testing.T) {
+ 				"(no visualizer support is implemented and it breaks the MA 2.9.0 handshake). roles=%v",
+ 				role, roles)
+ 		}
++		if role == "artwork@v1" || strings.HasPrefix(role, "artwork@") {
++			t.Errorf("receiver advertised %q; the artwork role must not be advertised "+
++				"because Receiver never consumes Client.ArtworkChunks and the channel blocks after 10 images. roles=%v",
++				role, roles)
++		}
+ 	}
+ 	if !hasPlayer {
+ 		t.Errorf("receiver did not advertise the player role; got roles=%v", roles)
+diff --git a/pkg/sendspin/receiver_shutdown_test.go b/pkg/sendspin/receiver_shutdown_test.go
+new file mode 100644
+index 0000000..c6984bc
+--- /dev/null
++++ b/pkg/sendspin/receiver_shutdown_test.go
+@@ -0,0 +1,94 @@
++// ABOUTME: Regression tests for receiver shutdown under command backpressure
++// ABOUTME: Proves local Close remains bounded when OnCommand is stalled
++package sendspin
++
++import (
++	"fmt"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/Sendspin/sendspin-go/pkg/protocol"
++)
++
++func TestReceiver_CloseIsBoundedWhenCommandCallbackStalls(t *testing.T) {
++	server, err := NewServer(ServerConfig{
++		Port:   0,
++		Name:   "Blocked Command Shutdown Test Server",
++		Source: NewTestTone(48000, 2),
++	})
++	if err != nil {
++		t.Fatalf("NewServer: %v", err)
++	}
++	errChan := make(chan error, 1)
++	go func() { errChan <- server.Start() }()
++	defer func() {
++		server.Stop()
++		select {
++		case <-errChan:
++		case <-time.After(5 * time.Second):
++			t.Error("server stop timeout")
++		}
++	}()
++
++	callbackEntered := make(chan struct{})
++	releaseCallback := make(chan struct{})
++	var enteredOnce sync.Once
++	receiver, err := NewReceiver(ReceiverConfig{
++		ServerAddr: fmt.Sprintf("localhost:%d", waitForServerPort(t, server)),
++		PlayerName: "Blocked Command Shutdown Client",
++		ClientID:   "blocked-command-shutdown-client",
++		OnCommand: func(protocol.PlayerCommand) {
++			enteredOnce.Do(func() { close(callbackEntered) })
++			<-releaseCallback
++		},
++	})
++	if err != nil {
++		t.Fatalf("NewReceiver: %v", err)
++	}
++	if err := receiver.Connect(); err != nil {
++		t.Fatalf("Receiver.Connect: %v", err)
++	}
++
++	var serverClient *ServerClient
++	waitFor(t, 3*time.Second, func() bool {
++		clients := server.Group().Clients()
++		if len(clients) == 0 {
++			return false
++		}
++		serverClient = clients[0]
++		return true
++	}, "receiver to join server")
++
++	for volume := 1; volume <= 25; volume++ {
++		command := protocol.PlayerCommand{Command: "volume", Volume: volume}
++		if err := serverClient.Send(
++			"server/command",
++			protocol.ServerCommandMessage{Player: &command},
++		); err != nil {
++			close(releaseCallback)
++			t.Fatalf("send command %d: %v", volume, err)
++		}
++	}
++	select {
++	case <-callbackEntered:
++	case <-time.After(2 * time.Second):
++		close(releaseCallback)
++		t.Fatal("command callback never blocked")
++	}
++	// Give the server writer time to put the remaining burst on the socket.
++	time.Sleep(50 * time.Millisecond)
++
++	closed := make(chan error, 1)
++	go func() { closed <- receiver.Close() }()
++	select {
++	case err := <-closed:
++		if err != nil {
++			t.Errorf("Receiver.Close: %v", err)
++		}
++	case <-time.After(time.Second):
++		close(releaseCallback)
++		t.Fatal("Receiver.Close blocked behind command backpressure")
++	}
++	close(releaseCallback)
++}
+diff --git a/pkg/sendspin/server.go b/pkg/sendspin/server.go
+index 390695e..b24f6dd 100644
+--- a/pkg/sendspin/server.go
++++ b/pkg/sendspin/server.go
+@@ -392,7 +392,7 @@ func (s *Server) handleConnection(conn *websocket.Conn) (retry bool) {
+ 		roles:        hello.SupportedRoles,
+ 		capabilities: hello.PlayerV1Support,
+ 		state:        "synchronized",
+-		volume:       100,
++		volume:       0,
+ 		muted:        false,
+ 		sendChan:     make(chan interface{}, 100),
+ 		done:         make(chan struct{}),
+diff --git a/pkg/sendspin/server_client.go b/pkg/sendspin/server_client.go
+index d3f93a6..b02d6c2 100644
+--- a/pkg/sendspin/server_client.go
++++ b/pkg/sendspin/server_client.go
+@@ -176,7 +176,7 @@ func NewServerClientFromConn(conn *websocket.Conn, id, name string, roles []stri
+ 		roles:        roles,
+ 		capabilities: capabilities,
+ 		state:        "synchronized",
+-		volume:       100,
++		volume:       0,
+ 		sendChan:     make(chan interface{}, 100),
+ 		done:         make(chan struct{}),
+ 	}

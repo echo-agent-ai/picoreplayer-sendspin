@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+
+LOGFILE="/var/log/sendspin-player.log"
+MAX_BYTES=65536
+
+if [ "$#" -ne 0 ]; then
+    printf '%s\n' "pcp-sendspin-log-view does not accept path arguments" >&2
+    exit 64
+fi
+
+if [ ! -r "$LOGFILE" ]; then
+    printf '%s\n' "Sendspin player log is not available."
+    exit 0
+fi
+
+redact_and_escape() {
+    sed -r \
+        -e 's#(://)[^/@[:space:]]*:[^/@[:space:]]*@#\1[REDACTED]@#g' \
+        -e 's#([?&])((access[-_])?token|api[-_]?key|secret|pass(word|wd))=[^&[:space:]]*#\1\2=[REDACTED]#gI' \
+        -e 's#(^|[[:space:]])((access[-_])?token|api[-_]?key|secret|pass(word|wd))=[^&[:space:]]*#\1\2=[REDACTED]#gI' \
+        -e 's#("((access[-_])?token|api[-_]?key|secret|pass(word|wd))"[[:space:]]*:[[:space:]]*")[^"]*"#\1[REDACTED]"#gI' \
+        -e 's#(^[[:space:]]*((access[-_])?token|api[-_]?key|secret|pass(word|wd))[[:space:]]*:[[:space:]]*)[^[:space:]]*#\1[REDACTED]#I' \
+        -e 's#(Authorization:[[:space:]]*(Basic|Bearer)[[:space:]]*)[^[:space:]]*#\1[REDACTED]#gI' \
+        -e 's#((X-)?Api[-_]?Key:[[:space:]]*)[^[:space:]]*#\1[REDACTED]#gI' \
+        -e 's/&/\&amp;/g' \
+        -e 's/</\&lt;/g' \
+        -e 's/>/\&gt;/g'
+}
+
+if ! size=$(wc -c 2>/dev/null < "$LOGFILE"); then
+    printf '%s\n' "Sendspin player log is not available."
+    exit 0
+fi
+if [ "$size" -eq 0 ]; then
+    printf '%s\n' "Sendspin player log is empty."
+    exit 0
+fi
+if [ "$size" -gt "$MAX_BYTES" ]; then
+    printf '%s\n' "[Sendspin player log truncated to the last ${MAX_BYTES} bytes.]"
+    tail -c "$MAX_BYTES" "$LOGFILE" | redact_and_escape
+else
+    cat "$LOGFILE" | redact_and_escape
+fi

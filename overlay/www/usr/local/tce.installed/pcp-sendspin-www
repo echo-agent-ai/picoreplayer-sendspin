@@ -1,28 +1,45 @@
 #!/bin/sh
 
 # Tiny Core adds extensions to the live filesystem in parallel. Install the
-# patched navigation only after every extension payload has been linked, so
-# the stock web extension cannot win a duplicate-path race.
+# patched stock web files only after every extension payload has been linked,
+# so the stock web extension cannot win a duplicate-path race.
 set -eu
 
-SOURCE="${PCP_SENDSPIN_NAV_SOURCE:-/usr/local/share/pcp-sendspin/pcp-functions}"
-TARGET="${PCP_SENDSPIN_NAV_TARGET:-/var/www/cgi-bin/pcp-functions}"
-TARGET_DIR=${TARGET%/*}
-TEMPORARY="$TARGET_DIR/.pcp-functions.sendspin.$$"
+NAV_SOURCE="${PCP_SENDSPIN_NAV_SOURCE:-/usr/local/share/pcp-sendspin/pcp-functions}"
+NAV_TARGET="${PCP_SENDSPIN_NAV_TARGET:-/var/www/cgi-bin/pcp-functions}"
+DIAG_SOURCE="${PCP_SENDSPIN_DIAG_SOURCE:-/usr/local/share/pcp-sendspin/diag_logs.cgi}"
+DIAG_TARGET="${PCP_SENDSPIN_DIAG_TARGET:-/var/www/cgi-bin/diag_logs.cgi}"
+NAV_DIR=${NAV_TARGET%/*}
+DIAG_DIR=${DIAG_TARGET%/*}
+NAV_TEMP="$NAV_DIR/.${NAV_TARGET##*/}.sendspin.$$"
+DIAG_TEMP="$DIAG_DIR/.${DIAG_TARGET##*/}.sendspin.$$"
 
-[ -r "$SOURCE" ] || {
-    echo "pcp-sendspin-www: patched navigation is missing: $SOURCE" >&2
+[ -r "$NAV_SOURCE" ] || {
+    echo "pcp-sendspin-www: patched navigation is missing: $NAV_SOURCE" >&2
     exit 1
 }
-[ -d "$TARGET_DIR" ] || {
-    echo "pcp-sendspin-www: navigation directory is missing: $TARGET_DIR" >&2
+[ -r "$DIAG_SOURCE" ] || {
+    echo "pcp-sendspin-www: patched diagnostics is missing: $DIAG_SOURCE" >&2
+    exit 1
+}
+[ -d "$NAV_DIR" ] || {
+    echo "pcp-sendspin-www: navigation directory is missing: $NAV_DIR" >&2
+    exit 1
+}
+[ -d "$DIAG_DIR" ] || {
+    echo "pcp-sendspin-www: diagnostics directory is missing: $DIAG_DIR" >&2
     exit 1
 }
 
 cleanup() {
-    rm -f "$TEMPORARY"
+    rm -f "$NAV_TEMP" "$DIAG_TEMP"
 }
 trap cleanup EXIT HUP INT TERM
-ln -s "$SOURCE" "$TEMPORARY"
-mv -f "$TEMPORARY" "$TARGET"
+
+# Prepare both links before replacing either live path. This keeps missing or
+# unreadable staged payloads from leaving the web UI partially installed.
+ln -s "$NAV_SOURCE" "$NAV_TEMP"
+ln -s "$DIAG_SOURCE" "$DIAG_TEMP"
+mv -f "$NAV_TEMP" "$NAV_TARGET"
+mv -f "$DIAG_TEMP" "$DIAG_TARGET"
 trap - EXIT HUP INT TERM

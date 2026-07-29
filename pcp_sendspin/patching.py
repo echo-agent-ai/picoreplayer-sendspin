@@ -102,15 +102,139 @@ def patch_navigation(source: str) -> str:
     return patched
 
 
+def patch_diagnostics_logs(source: str) -> str:
+    """Add the fixed Sendspin log to pCP's diagnostics log viewer safely."""
+
+    marker = "# pcp-sendspin-diagnostics-start"
+    if marker in source or "pcp-sendspin-log-view" in source:
+        raise PatchError("diagnostics log viewer is already patched for Sendspin")
+
+    lines = source.splitlines(keepends=True)
+    newline = "\r\n" if any(line.endswith("\r\n") for line in lines) else "\n"
+
+    list_anchor = '[ x"$LMSLOGS" != x"" ] && LOGS=${LOGS}" "$LMSLOGS'
+    list_matches = [
+        index for index, line in enumerate(lines) if line.strip() == list_anchor
+    ]
+    if len(list_matches) != 1:
+        raise PatchError(
+            "diagnostics log-list anchor must occur exactly once; "
+            f"found {len(list_matches)}"
+        )
+    list_block = (
+        f"{marker}{newline}"
+        f'SENDSPIN_LOG_NAME="sendspin-player.log"{newline}'
+        f'[ -r "${{LOGDIR}}/${{SENDSPIN_LOG_NAME}}" ] && '
+        f'LOGS="${{LOGS:-}}${{LOGS:+ }}${{SENDSPIN_LOG_NAME}}"{newline}'
+        f"# pcp-sendspin-diagnostics-end{newline}"
+    )
+    lines.insert(list_matches[0] + 1, list_block)
+
+    name_anchor = "LOGNAME=$(echo ${LOG:4} | sed -e 's/.log//' -e 's/[._]/ /g')"
+    name_matches = [
+        index for index, line in enumerate(lines) if line.strip() == name_anchor
+    ]
+    if len(name_matches) != 1:
+        raise PatchError(
+            "diagnostics log-name anchor must occur exactly once; "
+            f"found {len(name_matches)}"
+        )
+    name_index = name_matches[0]
+    indent = lines[name_index][: len(lines[name_index]) - len(lines[name_index].lstrip())]
+    lines[name_index] = (
+        f'{indent}if [ "$LOG" = "$SENDSPIN_LOG_NAME" ]; then{newline}'
+        f'{indent}\tLOGNAME="Sendspin player"{newline}'
+        f"{indent}else{newline}"
+        f"{indent}\t{name_anchor}{newline}"
+        f"{indent}fi{newline}"
+    )
+
+    function_starts = [
+        index
+        for index, line in enumerate(lines)
+        if line.strip() == "function pcp_log_show() {"
+    ]
+    call_ends = [
+        index
+        for index, line in enumerate(lines)
+        if line.strip() == '[ "$ACTION" = "Show" ] && pcp_log_show'
+    ]
+    if (
+        len(function_starts) != 1
+        or len(call_ends) != 1
+        or function_starts[0] >= call_ends[0]
+    ):
+        raise PatchError(
+            "diagnostics log-show anchor must contain exactly one ordered function/call pair"
+        )
+
+    generic_log_command = (
+        r'cat ${LOGDIR}/$LOG_TO_SHOW | sed "s/\u001b//g" | '
+        r'sed "s/\x0d//g" | '
+        r'sed -r "s/\[([0-9]{1,2}(;[0-9]{1,2}?)?)?[m|K]//g"'
+    )
+    show_block = """pcp_log_selection_is_allowed() {
+\t[ "$SELECTION" = "All" ] && return 0
+\tfor LOG in $LOGS; do
+\t\t[ "$LOG" = "$SELECTION" ] && return 0
+\tdone
+\treturn 1
+}
+
+pcp_log_show_one() {
+\tlocal LOG_TO_SHOW="$1"
+\tif [ "$LOG_TO_SHOW" = "$SENDSPIN_LOG_NAME" ]; then
+\t\tpcp_textarea_inform "$LOG_TO_SHOW" '/usr/local/bin/pcp-sendspin-log-view' 250
+\telse
+\t\tpcp_textarea_inform "$LOG_TO_SHOW" '__PCP_GENERIC_LOG_COMMAND__' 250
+\tfi
+}
+
+function pcp_log_show() {
+\tpcp_table_top "Show log file(s)"
+
+\tif [ "$SELECTION" = "All" ]; then
+\t\tfor LOG in $LOGS; do
+\t\t\tpcp_log_show_one "$LOG"
+\t\tdone
+\telse
+\t\tpcp_log_show_one "$SELECTION"
+\tfi
+
+\tpcp_table_end
+
+\tif [ "$SELECTION" != "All" ] && [ "$SELECTION" != "$SENDSPIN_LOG_NAME" ]; then
+\t\tLOG=${LOGDIR}/${SELECTION}
+\t\t[ $MODE -ge $MODE_PLAYER ] && pcp_pastebin_button $SELECTION
+\tfi
+}
+if [ "$ACTION" = "Show" ]; then
+\tpcp_log_selection_is_allowed && pcp_log_show
+fi
+"""
+    show_block = show_block.replace(
+        "__PCP_GENERIC_LOG_COMMAND__", generic_log_command
+    ).replace("\n", newline)
+    start = function_starts[0]
+    end = call_ends[0]
+    lines[start : end + 1] = [show_block]
+    return "".join(lines)
+
+
 _STARTUP_ANCHOR = """#----------------------------------------------------------------------------------------
 # LMS auto start
 #----------------------------------------------------------------------------------------
 """
 
 _STARTUP_BLOCK = """#----------------------------------------------------------------------------------------
-# Start Sendspin after pCP has configured networking and audio.
+# Prepare and start Sendspin after pCP has configured networking and audio.
 # pcp-sendspin-start
 #----------------------------------------------------------------------------------------
+if [ -x /usr/local/etc/init.d/sendspin ]; then
+\tif ! /usr/local/etc/init.d/sendspin prepare; then
+\t\techo "${RED}Could not expose the Sendspin ALSA equalizer device.${NORMAL}"
+\tfi
+fi
 if [ -x /usr/local/etc/init.d/sendspin ] && [ -f /etc/sysconfig/tcedir/sendspin/enabled ]; then
 \techo -n "${BLUE}Starting Sendspin...${NORMAL}"
 \tif /usr/local/etc/init.d/sendspin boot; then

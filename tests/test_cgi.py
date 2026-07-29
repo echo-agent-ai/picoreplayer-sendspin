@@ -43,7 +43,10 @@ class SendspinCgiTests(unittest.TestCase):
             "#!/bin/sh\n"
             "echo \"$*\" >> \"$SENDSPIN_SERVICE_CALLS\"\n"
             "if [ \"${SENDSPIN_SERVICE_FAIL_RESTART:-}\" = 1 ] && [ \"$1\" = restart ]; then echo 'Squeezelite conflict' >&2; exit 1; fi\n"
-            "case \"$1\" in status) echo 'Sendspin is not running.'; exit 1;; esac\n"
+            "case \"$1\" in\n"
+            "  devices) printf '%s' \"$SENDSPIN_DEVICE_OUTPUT\"; exit \"${SENDSPIN_DEVICE_STATUS:-0}\";;\n"
+            "  status) echo 'Sendspin is not running.'; exit 1;;\n"
+            "esac\n"
             "exit 0\n"
         )
         self.service.chmod(0o755)
@@ -57,6 +60,7 @@ class SendspinCgiTests(unittest.TestCase):
                 "SENDSPIN_STATE_DIR": str(self.state),
                 "SENDSPIN_HTTPD": str(self.decoder),
                 "SENDSPIN_SKIP_PLAYER_VALIDATION": "1",
+                "SENDSPIN_DEVICE_OUTPUT": "sendspin-audio-devices-v1\n",
                 "QUERY_STRING": "",
             }
         )
@@ -131,6 +135,103 @@ class SendspinCgiTests(unittest.TestCase):
         self.assertIn('method="post"', result.stdout)
         self.assertIn('name="CSRF_TOKEN"', result.stdout)
 
+    def test_enable_checkbox_uses_pcp_visible_control_markup(self):
+        result = self.run_cgi()
+
+        self.assertRegex(
+            result.stdout,
+            r'<input id="sendspin-enabled" type="checkbox" '
+            r'name="ENABLED" value="yes"[^>]*>'
+            r'\s*<label for="sendspin-enabled">&#8239;</label>',
+        )
+
+    def test_device_dropdown_uses_raw_identifiers_and_friendly_labels(self):
+        self.env["SENDSPIN_DEVICE_OUTPUT"] = (
+            "sendspin-audio-devices-v1\n"
+            "0\tequal\tALSA+Equalizer\n"
+            "1\thw%3ACARD%3DIQaudIODAC\tIQaudio+DAC+Pro%2FXLR\n"
+        )
+        subprocess.run(
+            [str(CONFIG_TOOL), "set", "no", "Kitchen", "", "equal", "flac", "150", "0", "48000", "16"],
+            env=self.env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        result = self.run_cgi()
+
+        self.assertIn('<select name="AUDIO_DEVICE"', result.stdout)
+        self.assertIn('<option value="">System default (no explicit device)</option>', result.stdout)
+        self.assertIn('<option value="equal" selected>ALSA Equalizer (equal)</option>', result.stdout)
+        self.assertIn(
+            '<option value="hw:CARD=IQaudIODAC">IQaudio DAC Pro/XLR (hw:CARD=IQaudIODAC) [system default]</option>',
+            result.stdout,
+        )
+
+    def test_device_dropdown_preserves_saved_device_when_temporarily_missing(self):
+        self.env["SENDSPIN_DEVICE_OUTPUT"] = (
+            "sendspin-audio-devices-v1\n"
+            "0\tequal\tALSA+Equalizer\n"
+        )
+        subprocess.run(
+            [str(CONFIG_TOOL), "set", "no", "Kitchen", "", "usb-disconnected", "flac", "150", "0", "48000", "16"],
+            env=self.env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        result = self.run_cgi()
+
+        self.assertIn(
+            '<option value="usb-disconnected" selected>Saved device currently unavailable (usb-disconnected)</option>',
+            result.stdout,
+        )
+        self.assertIn('<option value="equal">ALSA Equalizer (equal)</option>', result.stdout)
+
+    def test_device_dropdown_escapes_identifiers_and_labels_and_keeps_duplicate_labels(self):
+        self.env["SENDSPIN_DEVICE_OUTPUT"] = (
+            "sendspin-audio-devices-v1\n"
+            "0\tid%22%3E%3Cscript%3E%26%27\tDAC+%3CMain%3E+%26+%22Music%22\n"
+            "0\tdevice-one\tDuplicate+DAC\n"
+            "0\tdevice-two\tDuplicate+DAC\n"
+        )
+
+        result = self.run_cgi()
+
+        self.assertNotIn("<script>", result.stdout)
+        self.assertIn('value="id&quot;&gt;&lt;script&gt;&amp;&#39;"', result.stdout)
+        self.assertIn('DAC &lt;Main&gt; &amp; &quot;Music&quot;', result.stdout)
+        self.assertIn('value="device-one">Duplicate DAC (device-one)</option>', result.stdout)
+        self.assertIn('value="device-two">Duplicate DAC (device-two)</option>', result.stdout)
+
+    def test_device_dropdown_defaults_safely_when_enumeration_is_empty_or_fails(self):
+        empty = self.run_cgi()
+        self.assertIn(
+            '<option value="" selected>System default (no explicit device)</option>',
+            empty.stdout,
+        )
+
+        self.env["SENDSPIN_DEVICE_STATUS"] = "1"
+        self.env["SENDSPIN_DEVICE_OUTPUT"] = "enumeration failed <unsafe>"
+        failed = self.run_cgi()
+        self.assertIn(
+            '<option value="" selected>System default (no explicit device)</option>',
+            failed.stdout,
+        )
+        self.assertIn("Could not enumerate playback devices", failed.stdout)
+        self.assertNotIn("<unsafe>", failed.stdout)
+
+    def test_device_help_explains_equalizer_lifecycle_and_physical_bypass(self):
+        result = self.run_cgi()
+
+        self.assertIn("pCP Tweaks", result.stdout)
+        self.assertIn("disable ALSA Equalizer and reboot", result.stdout)
+        self.assertIn("enable it to download its extension and reboot", result.stdout)
+        self.assertIn("correct underlying DAC", result.stdout)
+        self.assertIn("physical DAC bypasses EQ", result.stdout)
+
     def test_corrupted_numeric_config_is_html_escaped(self):
         self.run_cgi(self.save_query())
         config = self.state / "player.yaml"
@@ -144,11 +245,14 @@ class SendspinCgiTests(unittest.TestCase):
         self.assertIn('name="BUFFER_MS" min="20" max="5000" value="&quot;', result.stdout)
 
     def test_save_writes_configuration_and_restarts_when_enabled(self):
-        result = self.run_cgi(self.save_query(NAME="Office", SERVER="ma.local:8927"))
+        result = self.run_cgi(self.save_query(
+            NAME="Office", SERVER="ma.local:8927", AUDIO_DEVICE="equal",
+        ))
 
         config = (self.state / "player.yaml").read_text()
         self.assertIn('name: "Office"', config)
         self.assertIn('server: "ma.local:8927"', config)
+        self.assertIn('audio_device: "equal"', config)
         self.assertTrue((self.state / "enabled").exists())
         self.assertIn("restart", self.service_calls.read_text())
         self.assertIn("configuration saved", result.stdout.lower())
@@ -191,7 +295,7 @@ class SendspinCgiTests(unittest.TestCase):
         result = self.run_cgi(self.save_query(NAME="Cross Site"), method="GET")
 
         self.assertFalse((self.state / "player.yaml").exists())
-        self.assertEqual(self.service_calls.read_text().strip(), "status")
+        self.assertEqual(self.service_calls.read_text().strip(), "devices\nstatus")
         self.assertNotIn("configuration saved", result.stdout.lower())
 
     def test_post_with_invalid_csrf_token_is_rejected(self):
@@ -200,7 +304,7 @@ class SendspinCgiTests(unittest.TestCase):
         result = self.run_cgi(query)
 
         self.assertFalse((self.state / "player.yaml").exists())
-        self.assertEqual(self.service_calls.read_text().strip(), "status")
+        self.assertEqual(self.service_calls.read_text().strip(), "devices\nstatus")
         self.assertIn("request token", result.stdout.lower())
 
     def test_oversized_post_is_rejected_before_reading_body(self):

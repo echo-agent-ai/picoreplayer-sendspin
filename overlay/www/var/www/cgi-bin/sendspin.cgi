@@ -13,6 +13,8 @@ URL_DECODER="${SENDSPIN_HTTPD:-$HTTPD}"
 REQUEST_METHOD="${REQUEST_METHOD:-GET}"
 FORM_DATA=""
 REQUEST_ERROR=""
+TAB=$(printf '\t')
+CR=$(printf '\r')
 
 case "$REQUEST_METHOD" in
     GET) ;;
@@ -68,6 +70,84 @@ html_escape() {
 
 config_get() {
     run_privileged "$CONFIG_TOOL" get "$1" 2>/dev/null || true
+}
+
+DEVICE_CATALOG_FILE=""
+DEVICE_CATALOG_OK="no"
+DEVICE_CATALOG_WARNING=""
+
+cleanup_device_catalog() {
+    [ -n "$DEVICE_CATALOG_FILE" ] && rm -f "$DEVICE_CATALOG_FILE"
+}
+
+load_device_catalog() {
+    umask 077
+    DEVICE_CATALOG_FILE=$(mktemp "${TMPDIR:-/tmp}/pcp-sendspin-devices.XXXXXX" 2>/dev/null || true)
+    if [ -z "$DEVICE_CATALOG_FILE" ]; then
+        DEVICE_CATALOG_WARNING="Could not enumerate playback devices."
+        return
+    fi
+    trap cleanup_device_catalog 0
+
+    if run_privileged "$SERVICE" devices > "$DEVICE_CATALOG_FILE" 2>/dev/null; then
+        CATALOG_HEADER=""
+        IFS= read -r CATALOG_HEADER < "$DEVICE_CATALOG_FILE" || true
+        if [ "$CATALOG_HEADER" = "sendspin-audio-devices-v1" ]; then
+            DEVICE_CATALOG_OK="yes"
+        else
+            DEVICE_CATALOG_WARNING="Could not enumerate playback devices: unsupported response format."
+        fi
+    else
+        DEVICE_CATALOG_WARNING="Could not enumerate playback devices."
+    fi
+}
+
+render_device_options() {
+    if [ -z "$SS_AUDIO_DEVICE" ]; then
+        echo '          <option value="" selected>System default (no explicit device)</option>'
+    else
+        echo '          <option value="">System default (no explicit device)</option>'
+    fi
+
+    CURRENT_DEVICE_FOUND="no"
+    if [ "$DEVICE_CATALOG_OK" = yes ]; then
+        {
+            IFS= read -r CATALOG_HEADER || true
+            while IFS="$TAB" read -r IS_DEFAULT ENCODED_IDENTIFIER ENCODED_LABEL EXTRA; do
+                [ -n "$ENCODED_IDENTIFIER" ] || continue
+                [ -n "$ENCODED_LABEL" ] || continue
+                [ -z "$EXTRA" ] || continue
+                case "$IS_DEFAULT" in 0|1) ;; *) continue ;; esac
+
+                IDENTIFIER=$("$URL_DECODER" -d "$ENCODED_IDENTIFIER") || continue
+                LABEL=$("$URL_DECODER" -d "$ENCODED_LABEL") || continue
+                [ -n "$IDENTIFIER" ] || continue
+                case "$IDENTIFIER$LABEL" in *"$CR"*) continue ;; esac
+                case "$IDENTIFIER$LABEL" in
+                    *'
+'*) continue ;;
+                esac
+
+                IDENTIFIER_HTML=$(html_escape "$IDENTIFIER")
+                LABEL_HTML=$(html_escape "$LABEL")
+                SELECTED=""
+                if [ "$IDENTIFIER" = "$SS_AUDIO_DEVICE" ]; then
+                    SELECTED=" selected"
+                    CURRENT_DEVICE_FOUND="yes"
+                fi
+                DEFAULT_NOTE=""
+                [ "$IS_DEFAULT" = 1 ] && DEFAULT_NOTE=" [system default]"
+                printf '          <option value="%s"%s>%s (%s)%s</option>\n' \
+                    "$IDENTIFIER_HTML" "$SELECTED" "$LABEL_HTML" "$IDENTIFIER_HTML" "$DEFAULT_NOTE"
+            done
+        } < "$DEVICE_CATALOG_FILE"
+    fi
+
+    if [ -n "$SS_AUDIO_DEVICE" ] && [ "$CURRENT_DEVICE_FOUND" != yes ]; then
+        AUDIO_DEVICE_HTML=$(html_escape "$SS_AUDIO_DEVICE")
+        printf '          <option value="%s" selected>Saved device currently unavailable (%s)</option>\n' \
+            "$AUDIO_DEVICE_HTML" "$AUDIO_DEVICE_HTML"
+    fi
 }
 
 MESSAGE=""
@@ -151,9 +231,12 @@ SS_MAX_BIT_DEPTH=$(config_get max_bit_depth)
 [ -n "$SS_MAX_SAMPLE_RATE" ] || SS_MAX_SAMPLE_RATE=48000
 [ -n "$SS_MAX_BIT_DEPTH" ] || SS_MAX_BIT_DEPTH=16
 
+load_device_catalog
+
 ESC_NAME=$(html_escape "$SS_NAME")
 ESC_SERVER=$(html_escape "$SS_SERVER")
 ESC_AUDIO_DEVICE=$(html_escape "$SS_AUDIO_DEVICE")
+ESC_DEVICE_CATALOG_WARNING=$(html_escape "$DEVICE_CATALOG_WARNING")
 ESC_MESSAGE=$(html_escape "$MESSAGE")
 ESC_CSRF_TOKEN=$(html_escape "$CSRF_TOKEN")
 ESC_BUFFER_MS=$(html_escape "$SS_BUFFER_MS")
@@ -179,10 +262,15 @@ echo '    <legend>Sendspin Settings</legend>'
 echo '    <form action="sendspin.cgi" method="post">'
 printf '      <input type="hidden" name="CSRF_TOKEN" value="%s">\n' "$ESC_CSRF_TOKEN"
 echo '      <table class="bggrey percent100">'
-printf '        <tr><td class="column240 center"><input type="checkbox" name="ENABLED" value="yes" %s></td><td>Enable Sendspin after boot. Disable Squeezelite first so both players do not claim the same ALSA device.</td></tr>\n' "$ENABLED_CHECKED"
+printf '        <tr><td class="column240 center"><input id="sendspin-enabled" type="checkbox" name="ENABLED" value="yes" %s><label for="sendspin-enabled">&#8239;</label></td><td>Enable Sendspin after boot. Disable Squeezelite first so both players do not claim the same ALSA device.</td></tr>\n' "$ENABLED_CHECKED"
 printf '        <tr><td><input class="large20" type="text" name="NAME" value="%s"></td><td>Player name shown in Music Assistant.</td></tr>\n' "$ESC_NAME"
 printf '        <tr><td><input class="large20" type="text" name="SERVER" value="%s"></td><td>Optional server address, for example <code>ma.local:8927</code>. Leave empty for mDNS discovery.</td></tr>\n' "$ESC_SERVER"
-printf '        <tr><td><input class="large20" type="text" name="AUDIO_DEVICE" value="%s"></td><td>Optional exact miniaudio playback-device name. Leave empty to use the ALSA default configured by pCP.</td></tr>\n' "$ESC_AUDIO_DEVICE"
+echo '        <tr><td><select name="AUDIO_DEVICE" class="large20">'
+render_device_options
+echo '        </select>'
+[ -n "$DEVICE_CATALOG_WARNING" ] && printf '        <br><span class="warning">%s</span>\n' "$ESC_DEVICE_CATALOG_WARNING"
+echo '        </td><td>Select an enumerated playback device. The saved value is its exact machine identifier; choose system default for no explicit device.</td></tr>'
+echo '        <tr><td colspan="2"><strong>Equalizer setup or recovery:</strong> in pCP Tweaks, disable ALSA Equalizer and reboot; enable it to download its extension and reboot; select the correct underlying DAC and reboot again; then choose the enumerated equalizer here. Selecting the physical DAC bypasses EQ.</td></tr>'
 echo '        <tr><td><select name="CODEC">'
 for codec in pcm opus flac; do
     [ "$codec" = "$SS_CODEC" ] && selected=selected || selected=""
@@ -209,7 +297,7 @@ echo '      <input type="submit" name="ACTION" value="Start">'
 echo '      <input type="submit" name="ACTION" value="Stop">'
 echo '      <input type="submit" name="ACTION" value="Restart">'
 echo '    </form>'
-echo '    <p>Logs: <code>/var/log/sendspin-player.log</code>. List devices over SSH with <code>sendspin-player --list-audio-devices</code>.</p>'
+echo '    <p>Logs: <code>/var/log/sendspin-player.log</code>. Playback devices are enumerated above using the Sendspin service account.</p>'
 echo '  </fieldset></div></td></tr>'
 echo '</table>'
 

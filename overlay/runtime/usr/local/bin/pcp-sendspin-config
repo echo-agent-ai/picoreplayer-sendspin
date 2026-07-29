@@ -16,10 +16,27 @@ PLAYER="${SENDSPIN_PLAYER:-/usr/local/bin/sendspin-player}"
 VALIDATE_AS="${SENDSPIN_VALIDATE_AS-tc:staff}"
 START_STOP_DAEMON="${SENDSPIN_START_STOP_DAEMON:-start-stop-daemon}"
 CHOWN="${SENDSPIN_CHOWN:-chown}"
+VALIDATION_DIR=""
+VALIDATION_STATE=""
 
 fail() {
     echo "pcp-sendspin-config: $*" >&2
     exit 1
+}
+
+cleanup_validation_state() {
+    [ -n "$VALIDATION_DIR" ] || return 0
+    rm -f "$VALIDATION_STATE" "$VALIDATION_STATE.pending" \
+        "$VALIDATION_DIR"/.player-state-*.tmp \
+        "$VALIDATION_DIR"/.player-state-pending-*.tmp
+    rmdir "$VALIDATION_DIR" 2>/dev/null || true
+    VALIDATION_DIR=""
+    VALIDATION_STATE=""
+}
+
+cleanup_set_values() {
+    rm -f "${temporary:-}"
+    cleanup_validation_state
 }
 
 validate_text() {
@@ -55,25 +72,31 @@ yaml_unescape() {
 
 validate_generated_config() {
     candidate=$1
+    VALIDATION_DIR="$STATE_DIR/.validate-state.$$"
+    VALIDATION_STATE="$VALIDATION_DIR/player-state.json"
+    mkdir "$VALIDATION_DIR"
+    chmod 700 "$VALIDATION_DIR"
     if [ -z "$VALIDATE_AS" ]; then
         if validation_output=$("$PLAYER" --config "$candidate" --daemon --no-reconnect \
-            --server 127.0.0.1:1 2>&1); then
+            --state-file "$VALIDATION_STATE" --server 127.0.0.1:1 2>&1); then
             validation_status=0
         else
             validation_status=$?
         fi
     else
-        "$CHOWN" "$VALIDATE_AS" "$candidate"
+        "$CHOWN" "$VALIDATE_AS" "$candidate" "$VALIDATION_DIR"
         validation_pid="$STATE_DIR/.validate.pid.$$"
         rm -f "$validation_pid"
         if validation_output=$("$START_STOP_DAEMON" --start --quiet -m -p "$validation_pid" -c "$VALIDATE_AS" \
-            --exec "$PLAYER" -- --config "$candidate" --daemon --no-reconnect --server 127.0.0.1:1 2>&1); then
+            --exec "$PLAYER" -- --config "$candidate" --daemon --no-reconnect \
+            --state-file "$VALIDATION_STATE" --server 127.0.0.1:1 2>&1); then
             validation_status=0
         else
             validation_status=$?
         fi
         rm -f "$validation_pid"
     fi
+    cleanup_validation_state
     case "$validation_output" in
         *"Connecting to ws://127.0.0.1:1/sendspin"*|*"Connection failed:"*) return 0 ;;
     esac
@@ -153,7 +176,7 @@ set_values() {
 
     mkdir -p "$STATE_DIR"
     temporary="$STATE_DIR/.player.yaml.tmp.$$"
-    trap 'rm -f "$temporary"' EXIT HUP INT TERM
+    trap cleanup_set_values EXIT HUP INT TERM
     {
         echo '# Managed by the piCorePlayer Sendspin web interface.'
         printf 'name: "%s"\n' "$(yaml_escape "$name")"

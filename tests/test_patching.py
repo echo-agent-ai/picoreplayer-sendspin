@@ -1,6 +1,7 @@
 import struct
 import unittest
 
+from pcp_sendspin import patching
 from pcp_sendspin.patching import (
     PatchError,
     parse_mbr_partitions,
@@ -67,6 +68,71 @@ class NavigationPatchTests(unittest.TestCase):
             patch_navigation("function pcp_navigation() { :; }\n")
 
 
+class DiagnosticsLogPatchTests(unittest.TestCase):
+    SOURCE = """#!/bin/sh
+PCPLOGS=$(ls \"$LOGDIR\" | grep pcp_ | grep log)
+[ x\"$PCPLOGS\" != x\"\" ] && LOGS=$PCPLOGS
+
+CWD=$(pwd)
+LMSLOGS=$(cd \"${LOGDIR}\"; ls slimserver/*.log)
+cd $CWD
+[ x\"$LMSLOGS\" != x\"\" ] && LOGS=${LOGS}\" \"$LMSLOGS
+[ x\"$LOGS\" = x\"\" ] && FIRST=\"No log files found.\" || FIRST=\"All\"
+
+for LOG in $LOGS; do
+    [ \"$LOG\" = \"$SELECTION\" ] && SEL=\" selected\" || SEL=\"\"
+    LOGNAME=$(echo ${LOG:4} | sed -e 's/.log//' -e 's/[._]/ /g')
+    echo \"$LOGNAME\"
+done
+
+function pcp_log_show() {
+    pcp_table_top \"Show log file(s)\"
+
+    if [ \"$SELECTION\" = \"All\" ]; then
+        for LOG in $LOGS; do
+            pcp_textarea_inform \"$LOG\" 'cat ${LOGDIR}/$LOG | sed \"s/\\u001b//g\" | sed \"s/\\x0d//g\" | sed -r \"s/\\[([0-9]{1,2}(;[0-9]{1,2}?)?)?[m|K]//g\"' 250
+        done
+    else
+        pcp_textarea_inform \"$SELECTION\" 'cat ${LOGDIR}/$SELECTION | sed \"s/\\u001b//g\" | sed \"s/\\x0d//g\" | sed -r \"s/\\[([0-9]{1,2}(;[0-9]{1,2}?)?)?[m|K]//g\"' 250
+    fi
+
+    pcp_table_end
+
+    if [ ! \"$SELECTION\" = \"All\" ]; then
+        LOG=${LOGDIR}/${SELECTION}
+        [ $MODE -ge $MODE_PLAYER ] && pcp_pastebin_button $SELECTION
+    fi
+}
+[ \"$ACTION\" = \"Show\" ] && pcp_log_show
+"""
+
+    def test_adds_fixed_sendspin_log_with_safe_viewer_and_selection_allowlist(self):
+        patched = patching.patch_diagnostics_logs(self.SOURCE)
+
+        self.assertIn('SENDSPIN_LOG_NAME="sendspin-player.log"', patched)
+        self.assertIn('[ -r "${LOGDIR}/${SENDSPIN_LOG_NAME}" ]', patched)
+        self.assertIn('LOGNAME="Sendspin player"', patched)
+        self.assertIn("/usr/local/bin/pcp-sendspin-log-view", patched)
+        self.assertIn("pcp_log_selection_is_allowed", patched)
+        self.assertIn(
+            '[ "$SELECTION" != "$SENDSPIN_LOG_NAME" ]',
+            patched,
+        )
+        self.assertNotIn("cat ${LOGDIR}/$SELECTION", patched)
+        self.assertNotIn("\x1b", patched)
+        self.assertIn(r'sed "s/\u001b//g"', patched)
+        self.assertEqual(patched.count("# pcp-sendspin-diagnostics-start"), 1)
+
+    def test_rejects_reapplying_diagnostics_patch(self):
+        once = patching.patch_diagnostics_logs(self.SOURCE)
+        with self.assertRaisesRegex(PatchError, "already patched"):
+            patching.patch_diagnostics_logs(once)
+
+    def test_rejects_unrecognized_diagnostics_layout(self):
+        with self.assertRaisesRegex(PatchError, "diagnostics.*anchor"):
+            patching.patch_diagnostics_logs("#!/bin/sh\necho unknown\n")
+
+
 class StartupPatchTests(unittest.TestCase):
     SOURCE = """# Run user commands
 if [ x\"\" != x\"$USER_COMMAND_1\" ]; then
@@ -85,10 +151,15 @@ fi
         patched = patch_startup(self.SOURCE)
 
         self.assertIn("# pcp-sendspin-start", patched)
+        self.assertIn("/usr/local/etc/init.d/sendspin prepare", patched)
         self.assertIn("/usr/local/etc/init.d/sendspin boot", patched)
         self.assertIn("/etc/sysconfig/tcedir/sendspin/enabled", patched)
         self.assertIn("if /usr/local/etc/init.d/sendspin boot; then", patched)
         self.assertIn("Failed.${NORMAL}", patched)
+        self.assertLess(
+            patched.index("/usr/local/etc/init.d/sendspin prepare"),
+            patched.index("/etc/sysconfig/tcedir/sendspin/enabled"),
+        )
         self.assertLess(patched.index("pcp-sendspin-start"), patched.index("# LMS auto start"))
         self.assertEqual(patched.count("pcp-sendspin-start"), 1)
 

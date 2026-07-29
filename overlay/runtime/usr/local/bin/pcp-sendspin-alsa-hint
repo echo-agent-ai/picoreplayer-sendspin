@@ -1,0 +1,153 @@
+#!/bin/sh
+
+set -eu
+
+ASOUND_CONF="${SENDSPIN_ASOUND_CONF:-/etc/asound.conf}"
+PCP_CONFIG="${SENDSPIN_PCP_CONFIG:-/usr/local/etc/pcp/pcp.cfg}"
+PCM_EQUAL_MODULE="${SENDSPIN_ALSA_PCM_EQUAL_MODULE:-/usr/local/lib/alsa-lib/libasound_module_pcm_equal.so}"
+CTL_EQUAL_MODULE="${SENDSPIN_ALSA_CTL_EQUAL_MODULE:-/usr/local/lib/alsa-lib/libasound_module_ctl_equal.so}"
+CAPS_MODULE="${SENDSPIN_ALSA_CAPS_MODULE:-/usr/local/lib/ladspa/caps.so}"
+
+rewrite_managed_hint() {
+    action=$1
+    directory=$(dirname "$ASOUND_CONF")
+    temporary=$(mktemp "$directory/.asound.conf.sendspin.XXXXXX")
+    trap 'rm -f "$temporary"' EXIT HUP INT TERM
+    cp -p "$ASOUND_CONF" "$temporary"
+
+    awk -v action="$action" '
+        function print_managed_hint() {
+            print "    hint {"
+            print "        show on"
+            print "        description \"ALSA Equalizer\""
+            print "    }"
+        }
+
+        /^[[:space:]]*pcm[.]equal[[:space:]]*[{]/ {
+            print
+            after_equal = 1
+            next
+        }
+
+        after_equal {
+            after_equal = 0
+            first = $0
+            if (first == "    hint {") {
+                got_second = (getline second) > 0
+                got_third = (getline third) > 0
+                got_fourth = (getline fourth) > 0
+                if (got_second && got_third && got_fourth &&
+                    second == "        show on" &&
+                    third == "        description \"ALSA Equalizer\"" &&
+                    fourth == "    }") {
+                    if (action == "add") {
+                        print_managed_hint()
+                    }
+                    next
+                }
+                if (action == "add") {
+                    print_managed_hint()
+                }
+                print first
+                if (got_second) print second
+                if (got_third) print third
+                if (got_fourth) print fourth
+                next
+            }
+            if (action == "add") {
+                print_managed_hint()
+            }
+        }
+
+        { print }
+    ' "$ASOUND_CONF" > "$temporary"
+
+    if cmp -s "$temporary" "$ASOUND_CONF"; then
+        rm -f "$temporary"
+        trap - EXIT HUP INT TERM
+        REWRITE_CHANGED=no
+        return 0
+    fi
+
+    mv -f "$temporary" "$ASOUND_CONF"
+    trap - EXIT HUP INT TERM
+    REWRITE_CHANGED=yes
+}
+
+remove_managed_hint() {
+    [ "$equal_count" = 1 ] || return 0
+    rewrite_managed_hint remove
+}
+
+if [ -f "$ASOUND_CONF" ]; then
+    equal_count=$(grep -Ec '^[[:space:]]*pcm[.]equal[[:space:]]*[{]' "$ASOUND_CONF" || true)
+else
+    equal_count=0
+fi
+
+case "$equal_count" in
+    0|1) ;;
+    *)
+        rewrite_managed_hint remove
+        echo "pcp-sendspin-alsa-hint: expected exactly one pcm.equal definition, found $equal_count" >&2
+        exit 1
+        ;;
+esac
+
+if [ ! -f "$PCP_CONFIG" ]; then
+    remove_managed_hint
+    echo "pcp-sendspin-alsa-hint: pCP configuration is missing: $PCP_CONFIG" >&2
+    exit 1
+fi
+
+alsa_eq_count=$(grep -Ec '^ALSAeq=' "$PCP_CONFIG" || true)
+if [ "$alsa_eq_count" != 1 ]; then
+    remove_managed_hint
+    echo "pcp-sendspin-alsa-hint: expected exactly one ALSAeq assignment in $PCP_CONFIG, found $alsa_eq_count" >&2
+    exit 1
+fi
+
+alsa_eq=$(sed -n 's/^ALSAeq=["'\'']*\([^"'\'']*\)["'\'']*$/\1/p' "$PCP_CONFIG" | sed -n '1p')
+equal_out_device=$(sed -n 's/^EQUAL_OUT_DEVICE=["'\'']*\([^"'\'']*\)["'\'']*$/\1/p' "$PCP_CONFIG" | sed -n '1p')
+
+if [ "$alsa_eq" = no ]; then
+    remove_managed_hint
+    exit 0
+fi
+
+if [ "$alsa_eq" != yes ]; then
+    remove_managed_hint
+    echo "pcp-sendspin-alsa-hint: pCP ALSAeq is not exactly yes or no; refusing to advertise the equalizer" >&2
+    exit 1
+fi
+
+if [ "$equal_count" = 0 ]; then
+    echo "pcp-sendspin-alsa-hint: pCP equalizer is enabled but pcm.equal is missing from $ASOUND_CONF" >&2
+    exit 1
+fi
+
+if [ ! -r "$PCM_EQUAL_MODULE" ]; then
+    remove_managed_hint
+    echo "pcp-sendspin-alsa-hint: PCM equalizer module is missing: $PCM_EQUAL_MODULE; disable the pCP equalizer, reboot, enable it, and reboot again" >&2
+    exit 1
+fi
+if [ ! -r "$CTL_EQUAL_MODULE" ]; then
+    remove_managed_hint
+    echo "pcp-sendspin-alsa-hint: control equalizer module is missing: $CTL_EQUAL_MODULE; disable the pCP equalizer, reboot, enable it, and reboot again" >&2
+    exit 1
+fi
+if [ ! -r "$CAPS_MODULE" ]; then
+    remove_managed_hint
+    echo "pcp-sendspin-alsa-hint: CAPS LADSPA library is missing: $CAPS_MODULE; disable the pCP equalizer, reboot, enable it, and reboot again" >&2
+    exit 1
+fi
+if [ -z "$equal_out_device" ]; then
+    remove_managed_hint
+    echo "pcp-sendspin-alsa-hint: pCP equalizer is enabled but its underlying equalizer output is not configured; select the correct equalizer output device in pCP and reboot" >&2
+    exit 1
+fi
+
+rewrite_managed_hint add
+if [ "$REWRITE_CHANGED" = yes ]; then
+    echo "Sendspin exposed pcm.equal as \"ALSA Equalizer\" in $ASOUND_CONF" >&2
+fi

@@ -149,14 +149,31 @@ class SendspinConfigScriptTests(unittest.TestCase):
         self.assertIn("rejected", result.stderr)
         self.assertEqual((self.state_dir / "player.yaml").read_bytes(), before)
 
-    def test_player_validation_drops_to_runtime_account(self):
+    def test_player_validation_drops_to_runtime_account_with_isolated_state(self):
         calls = Path(self.tempdir.name) / "validation-calls"
         fake_ssd = Path(self.tempdir.name) / "start-stop-daemon"
         fake_ssd.write_text(
-            f'#!/bin/sh\nprintf "%s\\n" "$*" > "{calls}"\n'
-            'echo "Connecting to ws://127.0.0.1:1/sendspin"\nexit 1\n'
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$*" > "{calls}"\n'
+            "state_file=\n"
+            "while [ \"$#\" -gt 0 ]; do\n"
+            "    if [ \"$1\" = --state-file ]; then\n"
+            "        shift\n"
+            "        state_file=$1\n"
+            "        break\n"
+            "    fi\n"
+            "    shift\n"
+            "done\n"
+            "[ -n \"$state_file\" ] || exit 42\n"
+            f'printf "state=%s\\n" "$state_file" >> "{calls}"\n'
+            "printf 'validation-only\\n' > \"$state_file\"\n"
+            'echo "Connecting to ws://127.0.0.1:1/sendspin"\n'
+            "exit 1\n"
         )
         fake_ssd.chmod(0o755)
+        self.state_dir.mkdir()
+        persistent_state = self.state_dir / "player-state.json"
+        persistent_state.write_text("persistent-volume-state\n")
         self.env.pop("SENDSPIN_SKIP_PLAYER_VALIDATION")
         self.env["SENDSPIN_VALIDATE_AS"] = "tc:staff"
         self.env["SENDSPIN_START_STOP_DAEMON"] = str(fake_ssd)
@@ -165,9 +182,14 @@ class SendspinConfigScriptTests(unittest.TestCase):
 
         self.run_config("set", "no", "Player", "", "", "flac", "150", "0", "48000", "16")
 
-        invocation = calls.read_text()
+        invocation, state_record = calls.read_text().splitlines()
         self.assertIn("-c tc:staff", invocation)
         self.assertIn("--exec /bin/true", invocation)
+        self.assertIn("--state-file", invocation)
+        validation_state = Path(state_record.removeprefix("state="))
+        self.assertEqual(persistent_state.read_text(), "persistent-volume-state\n")
+        self.assertFalse(validation_state.exists())
+        self.assertFalse(validation_state.parent.exists())
 
 
 if __name__ == "__main__":

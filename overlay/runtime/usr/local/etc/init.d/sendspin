@@ -5,8 +5,10 @@ set -eu
 STATE_DIR="${SENDSPIN_STATE_DIR:-/etc/sysconfig/tcedir/sendspin}"
 CONFIG="$STATE_DIR/player.yaml"
 ENABLED_FILE="$STATE_DIR/enabled"
+PLAYER_STATE="${SENDSPIN_PLAYER_STATE:-$STATE_DIR/player-state/state.json}"
 DAEMON="${SENDSPIN_DAEMON:-/usr/local/bin/sendspin-player}"
 RUNNER="${SENDSPIN_RUNNER:-/usr/local/bin/pcp-sendspin-run}"
+ALSA_HINT_TOOL="${SENDSPIN_ALSA_HINT_TOOL:-/usr/local/bin/pcp-sendspin-alsa-hint}"
 PCP_CONFIG="${SENDSPIN_PCP_CONFIG:-/usr/local/etc/pcp/pcp.cfg}"
 SQUEEZELITE_PIDFILE="${SENDSPIN_SQUEEZELITE_PIDFILE:-/var/run/squeezelite.pid}"
 PIDFILE="${SENDSPIN_PIDFILE:-/var/run/sendspin-player.pid}"
@@ -16,14 +18,23 @@ RUN_AS="${SENDSPIN_RUN_AS-tc:staff}"
 START_WAIT="${SENDSPIN_START_WAIT:-1}"
 LOG_MAX_BYTES="${SENDSPIN_LOG_MAX_BYTES:-1048576}"
 CHOWN="${SENDSPIN_CHOWN:-chown}"
-
+DEVICE_LIST_PIDFILE="${SENDSPIN_DEVICE_LIST_PIDFILE:-/var/run/sendspin-device-list.pid}"
+DEVICE_LIST_LOCK="${SENDSPIN_DEVICE_LIST_LOCK:-/var/run/sendspin-device-list.lock}"
+DEVICE_LIST_TIMEOUT="${SENDSPIN_DEVICE_LIST_TIMEOUT:-10}"
+DEVICE_LIST_KILL_AFTER="${SENDSPIN_DEVICE_LIST_KILL_AFTER:-2}"
+TIMEOUT="${SENDSPIN_TIMEOUT_COMMAND:-timeout}"
 export SENDSPIN_STATE_DIR="$STATE_DIR"
 export SENDSPIN_DAEMON="$DAEMON"
 export SENDSPIN_LOGFILE="$LOGFILE"
+export LD_LIBRARY_PATH="/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 fail() {
     echo "sendspin: $*" >&2
     exit 1
+}
+
+require_run_as() {
+    [ -n "$RUN_AS" ] || fail "Sendspin service account must not be empty"
 }
 
 pidfile_running() {
@@ -59,7 +70,10 @@ squeezelite_active() {
 }
 
 prepare_runtime_files() {
+    require_run_as
     mkdir -p "$(dirname "$LOGFILE")"
+    mkdir -p "$(dirname "$PLAYER_STATE")"
+    chmod 750 "$(dirname "$PLAYER_STATE")"
     if [ -f "$LOGFILE" ]; then
         log_size=$(wc -c < "$LOGFILE" | tr -d ' ')
         if [ "$log_size" -gt "$LOG_MAX_BYTES" ]; then
@@ -67,18 +81,21 @@ prepare_runtime_files() {
         fi
     fi
     : >> "$LOGFILE"
-    if [ -n "$RUN_AS" ]; then
-        "$CHOWN" "$RUN_AS" "$CONFIG" "$LOGFILE"
-    fi
+    "$CHOWN" "$RUN_AS" "$CONFIG" "$LOGFILE" "$(dirname "$PLAYER_STATE")"
+    [ ! -e "$PLAYER_STATE" ] || "$CHOWN" "$RUN_AS" "$PLAYER_STATE"
+    [ ! -e "$PLAYER_STATE.pending" ] || "$CHOWN" "$RUN_AS" "$PLAYER_STATE.pending"
 }
 
 launch_player() {
-    if [ -n "$RUN_AS" ]; then
-        "$START_STOP_DAEMON" --start --quiet -b -m -p "$PIDFILE" -c "$RUN_AS" \
-            --exec "$RUNNER" -- --config "$CONFIG"
-    else
-        "$START_STOP_DAEMON" --start --quiet -b -m -p "$PIDFILE" \
-            --exec "$RUNNER" -- --config "$CONFIG"
+    require_run_as
+    "$START_STOP_DAEMON" --start --quiet -b -m -p "$PIDFILE" -c "$RUN_AS" \
+        --exec "$RUNNER" -- --config "$CONFIG" --state-file "$PLAYER_STATE"
+}
+
+prepare_alsa() {
+    [ -x "$ALSA_HINT_TOOL" ] || fail "ALSA hint helper is missing or not executable: $ALSA_HINT_TOOL"
+    if ! "$ALSA_HINT_TOOL"; then
+        fail "could not expose the generated ALSA equalizer PCM"
     fi
 }
 
@@ -96,6 +113,7 @@ start_player() {
     fi
     rm -f "$PIDFILE"
     prepare_runtime_files
+    prepare_alsa
     echo "Starting Sendspin..."
     launch_player
     [ "$START_WAIT" = 0 ] || sleep "$START_WAIT"
@@ -103,6 +121,52 @@ start_player() {
         rm -f "$PIDFILE"
         fail "Sendspin did not remain running; inspect $LOGFILE"
     fi
+}
+
+cleanup_device_list() {
+    rm -f "$DEVICE_LIST_PIDFILE"
+    rmdir "$DEVICE_LIST_LOCK" 2>/dev/null || true
+}
+
+DEVICE_LIST_TIMEOUT_PID=""
+
+abort_device_list() {
+    exit_status="$1"
+    trap - HUP INT TERM
+    if [ -s "$DEVICE_LIST_PIDFILE" ]; then
+        "$START_STOP_DAEMON" --stop --quiet -s KILL \
+            -p "$DEVICE_LIST_PIDFILE" -x "$DAEMON" 2>/dev/null || true
+    fi
+    if [ -n "$DEVICE_LIST_TIMEOUT_PID" ]; then
+        wait "$DEVICE_LIST_TIMEOUT_PID" 2>/dev/null || true
+    fi
+    cleanup_device_list
+    trap - EXIT
+    exit "$exit_status"
+}
+
+list_devices() {
+    [ -x "$DAEMON" ] || fail "Sendspin binary is missing or not executable: $DAEMON"
+    require_run_as
+    if ! mkdir "$DEVICE_LIST_LOCK" 2>/dev/null; then
+        fail "audio-device enumeration is already in progress"
+    fi
+
+    trap cleanup_device_list EXIT
+    trap 'abort_device_list 129' HUP
+    trap 'abort_device_list 130' INT
+    trap 'abort_device_list 143' TERM
+    rm -f "$DEVICE_LIST_PIDFILE"
+    status=0
+    "$TIMEOUT" -k "$DEVICE_LIST_KILL_AFTER" "$DEVICE_LIST_TIMEOUT" \
+        "$START_STOP_DAEMON" --start --quiet -m -p "$DEVICE_LIST_PIDFILE" -c "$RUN_AS" \
+        --exec "$DAEMON" -- --list-audio-devices --list-audio-devices-format url-tsv &
+    DEVICE_LIST_TIMEOUT_PID=$!
+    wait "$DEVICE_LIST_TIMEOUT_PID" || status=$?
+    DEVICE_LIST_TIMEOUT_PID=""
+    cleanup_device_list
+    trap - EXIT HUP INT TERM
+    return "$status"
 }
 
 stop_player() {
@@ -133,6 +197,9 @@ stop_player() {
 }
 
 case "${1:-}" in
+    prepare)
+        prepare_alsa
+        ;;
     boot)
         if [ ! -f "$ENABLED_FILE" ]; then
             echo "Sendspin is disabled."
@@ -158,7 +225,10 @@ case "${1:-}" in
         echo "Sendspin is not running."
         exit 1
         ;;
+    devices)
+        list_devices
+        ;;
     *)
-        fail "usage: $0 {boot|start|stop|restart|status}"
+        fail "usage: $0 {prepare|boot|start|stop|restart|status|devices}"
         ;;
 esac

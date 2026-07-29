@@ -1,0 +1,56 @@
+diff --git a/pkg/sendspin/receiver.go b/pkg/sendspin/receiver.go
+index 3143860..d132174 100644
+--- a/pkg/sendspin/receiver.go
++++ b/pkg/sendspin/receiver.go
+@@ -190,11 +190,10 @@ func (r *Receiver) Connect() error {
+ 			BufferCapacity:    r.config.BufferCapacity,
+ 			SupportedCommands: []string{"volume", "mute"},
+ 		},
+-		ArtworkV1Support: &protocol.ArtworkV1Support{
+-			Channels: []protocol.ArtworkChannel{
+-				{Source: "album", Format: "jpeg", MediaWidth: 600, MediaHeight: 600},
+-			},
+-		},
++		// Artwork is intentionally not advertised: protocol.Client can route
++		// artwork chunks, but Receiver has no consumer or callback for them.
++		// Advertising the role would fill ArtworkChunks after ten images and
++		// block the shared WebSocket read loop, including time-sync responses.
+ 	}
+ 
+ 	r.client = protocol.NewClient(clientConfig)
+diff --git a/pkg/sendspin/receiver_hello_integration_test.go b/pkg/sendspin/receiver_hello_integration_test.go
+index 42539ee..6005477 100644
+--- a/pkg/sendspin/receiver_hello_integration_test.go
++++ b/pkg/sendspin/receiver_hello_integration_test.go
+@@ -9,13 +9,12 @@ import (
+ 	"time"
+ )
+ 
+-// TestReceiver_DoesNotAdvertiseVisualizer connects a real Receiver to a real
+-// Server and asserts the advertised role list excludes visualizer@v1. The
+-// receiver implements no visualizer behavior, and advertising a stale
+-// visualizer support struct breaks the handshake against spec-current servers
+-// (e.g. Music Assistant 2.9.0's aiosendspin requires fields the Go struct does
+-// not send, so the whole client/hello fails to parse). See issue #136.
+-func TestReceiver_DoesNotAdvertiseVisualizer(t *testing.T) {
++// TestReceiver_DoesNotAdvertiseUnconsumedRoles connects a real Receiver to a
++// real Server and asserts the advertised role list excludes roles for which the
++// receiver has no consumer. Visualizer support breaks the handshake against
++// spec-current servers, while artwork eventually fills the protocol channel
++// and blocks the WebSocket read loop across track changes.
++func TestReceiver_DoesNotAdvertiseUnconsumedRoles(t *testing.T) {
+ 	server, err := NewServer(ServerConfig{
+ 		Port:   0,
+ 		Name:   "Hello Roles Test Server",
+@@ -80,6 +79,11 @@ func TestReceiver_DoesNotAdvertiseVisualizer(t *testing.T) {
+ 				"(no visualizer support is implemented and it breaks the MA 2.9.0 handshake). roles=%v",
+ 				role, roles)
+ 		}
++		if role == "artwork@v1" || strings.HasPrefix(role, "artwork@") {
++			t.Errorf("receiver advertised %q; the artwork role must not be advertised "+
++				"because Receiver never consumes Client.ArtworkChunks and the channel blocks after 10 images. roles=%v",
++				role, roles)
++		}
+ 	}
+ 	if !hasPlayer {
+ 		t.Errorf("receiver did not advertise the player role; got roles=%v", roles)

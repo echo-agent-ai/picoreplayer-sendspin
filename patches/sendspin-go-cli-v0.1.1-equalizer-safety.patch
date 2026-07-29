@@ -1,0 +1,940 @@
+diff --git a/dist/systemd/sendspin-player.service b/dist/systemd/sendspin-player.service
+index ff0f97e..c825551 100644
+--- a/dist/systemd/sendspin-player.service
++++ b/dist/systemd/sendspin-player.service
+@@ -13,7 +13,11 @@ EnvironmentFile=-/etc/default/sendspin-player
+ # Pass CLI flags via SENDSPIN_PLAYER_OPTS in the environment file.
+ # ExecStart is overridden below to append them.
+ ExecStart=
+-ExecStart=/usr/local/bin/sendspin-player --daemon $SENDSPIN_PLAYER_OPTS
++ExecStart=/usr/local/bin/sendspin-player --daemon --state-file /var/lib/sendspin/player-state.json $SENDSPIN_PLAYER_OPTS
++
++# Give the hardened service a dedicated writable location for safety state.
++StateDirectory=sendspin
++StateDirectoryMode=0750
+ 
+ # Hardening
+ NoNewPrivileges=true
+diff --git a/internal/ui/model.go b/internal/ui/model.go
+index 173866d..a33a7ac 100644
+--- a/internal/ui/model.go
++++ b/internal/ui/model.go
+@@ -338,11 +338,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+ 				m.volume = 100
+ 			}
+ 			if m.volumeCtrl != nil {
+-				select {
+-				case m.volumeCtrl.Changes <- VolumeChangeMsg{Volume: m.volume, Muted: m.muted}:
+-				default:
+-					// Channel full, skip
+-				}
++				m.volumeCtrl.Publish(VolumeChangeMsg{Volume: m.volume, Muted: m.muted})
+ 			}
+ 		}
+ 	case "down":
+@@ -352,22 +348,14 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+ 				m.volume = 0
+ 			}
+ 			if m.volumeCtrl != nil {
+-				select {
+-				case m.volumeCtrl.Changes <- VolumeChangeMsg{Volume: m.volume, Muted: m.muted}:
+-				default:
+-					// Channel full, skip
+-				}
++				m.volumeCtrl.Publish(VolumeChangeMsg{Volume: m.volume, Muted: m.muted})
+ 			}
+ 		}
+ 	case "m":
+ 		m.muted = !m.muted
+ 		// Send volume change to player via channel
+ 		if m.volumeCtrl != nil {
+-			select {
+-			case m.volumeCtrl.Changes <- VolumeChangeMsg{Volume: m.volume, Muted: m.muted}:
+-			default:
+-				// Channel full, skip
+-			}
++			m.volumeCtrl.Publish(VolumeChangeMsg{Volume: m.volume, Muted: m.muted})
+ 		}
+ 	case " ":
+ 		if m.transportCtrl != nil {
+@@ -433,10 +421,11 @@ func (m *Model) applyStatus(msg StatusMsg) {
+ 	if msg.ArtworkPath != "" {
+ 		m.artworkPath = msg.ArtworkPath
+ 	}
+-	// Volume is always applied when explicitly sent (can be 0 for silent)
+-	// We rely on caller not sending Volume=0 in messages unless it's intentional
+-	if msg.Volume != 0 {
+-		m.volume = msg.Volume
++	if msg.Volume != nil {
++		m.volume = *msg.Volume
++	}
++	if msg.Muted != nil {
++		m.muted = *msg.Muted
+ 	}
+ 	// Always apply stats - they can legitimately be zero
+ 	m.received = msg.Received
+@@ -460,7 +449,8 @@ type StatusMsg struct {
+ 	Artist        string
+ 	Album         string
+ 	ArtworkPath   string
+-	Volume        int
++	Volume        *int
++	Muted         *bool
+ 	Received      int64
+ 	Played        int64
+ 	Dropped       int64
+diff --git a/internal/ui/model_test.go b/internal/ui/model_test.go
+index 02f4e36..6720736 100644
+--- a/internal/ui/model_test.go
++++ b/internal/ui/model_test.go
+@@ -17,8 +17,8 @@ func TestNewModel(t *testing.T) {
+ 		t.Error("expected connected to be false initially")
+ 	}
+ 
+-	if model.volume != 100 {
+-		t.Errorf("expected default volume 100, got %d", model.volume)
++	if model.volume != 0 {
++		t.Errorf("expected fail-safe default volume 0, got %d", model.volume)
+ 	}
+ 
+ 	if model.muted {
+@@ -34,6 +34,48 @@ func TestNewModel(t *testing.T) {
+ 	}
+ }
+ 
++func TestNewModelUsesRestoredVolumeState(t *testing.T) {
++	model := NewModel(Config{InitialVolume: 37, InitialMuted: true})
++	if model.volume != 37 || !model.muted {
++		t.Fatalf("initial volume state = (%d, %v), want (37, true)", model.volume, model.muted)
++	}
++}
++
++func TestVolumeControlCoalescesQueuedChangesToLatestState(t *testing.T) {
++	control := NewVolumeControl()
++	for _, change := range []VolumeChangeMsg{
++		{Volume: 80, Muted: false},
++		{Volume: 60, Muted: false},
++		{Volume: 20, Muted: true},
++	} {
++		control.Publish(change)
++	}
++
++	got := <-control.Changes
++	if got.Volume != 20 || !got.Muted {
++		t.Fatalf("queued state = (%d, %v), want latest (20, true)", got.Volume, got.Muted)
++	}
++	select {
++	case extra := <-control.Changes:
++		t.Fatalf("stale queued state remained: %+v", extra)
++	default:
++	}
++}
++
++func TestQueuedTUIVolumeChangeUsesRestoredState(t *testing.T) {
++	control := NewVolumeControl()
++	model := NewModel(Config{VolumeCtrl: control, InitialVolume: 37, InitialMuted: true})
++	model.handleKey(fakeKeyMsg("down"))
++	select {
++	case change := <-control.Changes:
++		if change.Volume != 32 || !change.Muted {
++			t.Fatalf("queued change = (%d, %v), want (32, true)", change.Volume, change.Muted)
++		}
++	default:
++		t.Fatal("TUI did not queue volume change")
++	}
++}
++
+ func TestStatusMsgConnected(t *testing.T) {
+ 	model := NewModel(Config{})
+ 
+@@ -159,8 +201,9 @@ func TestStatusMsgArtworkPath(t *testing.T) {
+ func TestStatusMsgVolume(t *testing.T) {
+ 	model := NewModel(Config{})
+ 
++	volume := 75
+ 	msg := StatusMsg{
+-		Volume: 75,
++		Volume: &volume,
+ 	}
+ 
+ 	model.applyStatus(msg)
+@@ -170,6 +213,16 @@ func TestStatusMsgVolume(t *testing.T) {
+ 	}
+ }
+ 
++func TestStatusMsgAppliesExplicitZeroAndMute(t *testing.T) {
++	model := NewModel(Config{InitialVolume: 37})
++	zero := 0
++	muted := true
++	model.applyStatus(StatusMsg{Volume: &zero, Muted: &muted})
++	if model.volume != 0 || !model.muted {
++		t.Fatalf("status volume state = (%d, %v), want (0, true)", model.volume, model.muted)
++	}
++}
++
+ func TestStatusMsgStats(t *testing.T) {
+ 	model := NewModel(Config{})
+ 
+@@ -246,24 +299,22 @@ func TestMultipleStatusUpdates(t *testing.T) {
+ func TestStatusMsgZeroValues(t *testing.T) {
+ 	model := NewModel(Config{})
+ 
+-	// Set some non-zero values first
++	volume := 75
+ 	model.applyStatus(StatusMsg{
+-		Volume:   75,
++		Volume:   &volume,
+ 		Received: 100,
+ 	})
+ 
+-	// Apply zero values - Volume should not update (0 is ignored), but stats should
++	zero := 0
+ 	model.applyStatus(StatusMsg{
+-		Volume:   0,
++		Volume:   &zero,
+ 		Received: 0,
+ 	})
+ 
+-	// Volume should NOT be updated to 0 (0 is special case)
+-	if model.volume == 0 {
+-		t.Error("volume should not be updated to 0")
++	if model.volume != 0 {
++		t.Error("explicit zero volume should be applied")
+ 	}
+ 
+-	// Stats should be updated (0 is valid)
+ 	if model.received != 0 {
+ 		t.Error("received stats should be updated to 0")
+ 	}
+diff --git a/internal/ui/tui.go b/internal/ui/tui.go
+index f46cb99..ef291bc 100644
+--- a/internal/ui/tui.go
++++ b/internal/ui/tui.go
+@@ -13,11 +13,23 @@ type VolumeControl struct {
+ 
+ func NewVolumeControl() *VolumeControl {
+ 	return &VolumeControl{
+-		Changes: make(chan VolumeChangeMsg, 10),
++		Changes: make(chan VolumeChangeMsg, 1),
+ 		Quit:    make(chan QuitMsg, 1),
+ 	}
+ }
+ 
++// Publish coalesces pending changes so delayed startup applies the user's
++// latest requested state rather than an arbitrary earlier keypress.
++func (v *VolumeControl) Publish(change VolumeChangeMsg) {
++	for {
++		select {
++		case v.Changes <- change:
++			return
++		case <-v.Changes:
++		}
++	}
++}
++
+ type TransportMsg struct {
+ 	Command string // "play", "pause", "toggle", "next", "previous", "reconnect"
+ }
+@@ -39,6 +51,10 @@ func NewTransportControl() *TransportControl {
+ type Config struct {
+ 	VolumeCtrl    *VolumeControl
+ 	TransportCtrl *TransportControl
++	// InitialVolume and InitialMuted must be the state restored from durable
++	// storage before the TUI starts. Their zero values are intentionally safe.
++	InitialVolume int
++	InitialMuted  bool
+ 	// ConfigPath is where WriteStringKey persists settings like audio_device.
+ 	// Empty disables the Save action in modals that would write to disk.
+ 	ConfigPath string
+@@ -49,7 +65,8 @@ type Config struct {
+ 
+ func NewModel(cfg Config) Model {
+ 	return Model{
+-		volume:        100,
++		volume:        cfg.InitialVolume,
++		muted:         cfg.InitialMuted,
+ 		state:         "idle",
+ 		playbackState: "idle",
+ 		volumeCtrl:    cfg.VolumeCtrl,
+diff --git a/main.go b/main.go
+index ecd8915..905e17e 100644
+--- a/main.go
++++ b/main.go
+@@ -10,6 +10,7 @@ import (
+ 	"log"
+ 	"os"
+ 	"os/signal"
++	"path/filepath"
+ 	"runtime"
+ 	"syscall"
+ 	"time"
+@@ -39,6 +40,7 @@ var (
+ 	bufferCapacity = flag.Int("buffer-capacity", 1048576, "Buffer capacity in bytes advertised to server (default: 1MB)")
+ 	clientID       = flag.String("client-id", "", "Override the persisted client_id. When set, the value is written to the config file and reused on subsequent launches.")
+ 	configPath     = flag.String("config", "", "Path to player.yaml config file. Default search: $SENDSPIN_PLAYER_CONFIG, ~/.config/sendspin/player.yaml, /etc/sendspin/player.yaml.")
++	stateFile      = flag.String("state-file", "", "Path to durable player volume/mute state. Default: player-state.json beside the loaded config.")
+ 	audioDevice    = flag.String("audio-device", "", "Playback device name (see --list-audio-devices). Empty = miniaudio default.")
+ 	listAudio      = flag.Bool("list-audio-devices", false, "List available playback devices and exit.")
+ 	maxSampleRate  = flag.Int("max-sample-rate", 0, "Cap the highest sample rate advertised to the server. 0 = auto-probe the audio device. Set explicitly when the auto-probe is wrong (e.g. Pi3 onboard headphones report 192k but can't actually drain it).")
+@@ -93,6 +95,33 @@ func main() {
+ 		}
+ 	}
+ 
++	// Load and durably establish the player's volume/mute state before starting
++	// the TUI, discovery, or any network connection. Missing/corrupt state
++	// fails safe to explicit volume 0.
++	stateConfigPath := loadedConfigPath
++	if stateConfigPath == "" {
++		stateConfigPath = *configPath
++	}
++	var volumeStatePath string
++	if *stateFile != "" {
++		volumeStatePath = filepath.Clean(*stateFile)
++	} else {
++		volumeStatePath, err = playerVolumeStatePath(stateConfigPath)
++		if err != nil {
++			log.Fatalf("volume state path: %v", err)
++		}
++	}
++	volumeStore := newPlayerVolumeStateStore(volumeStatePath)
++	initialVolumeState, loadVolumeErr := volumeStore.Load()
++	if loadVolumeErr != nil {
++		log.Printf("volume state invalid; resetting to safe volume 0: %v", loadVolumeErr)
++		initialVolumeState = safePlayerVolumeState()
++	}
++	if err := volumeStore.Save(initialVolumeState.Volume, initialVolumeState.Muted); err != nil {
++		log.Fatalf("volume state is not durably writable; refusing unsafe startup: %v", err)
++	}
++	log.Printf("Restored volume state: %d%%, muted=%v", initialVolumeState.Volume, initialVolumeState.Muted)
++
+ 	playerName := *name
+ 	if playerName == "" {
+ 		hostname, err := os.Hostname()
+@@ -133,6 +162,8 @@ func main() {
+ 		tuiProg, err = ui.Run(ui.Config{
+ 			VolumeCtrl:    volumeCtrl,
+ 			TransportCtrl: transportCtrl,
++			InitialVolume: initialVolumeState.Volume,
++			InitialMuted:  initialVolumeState.Muted,
+ 			ConfigPath:    uiConfigPath,
+ 			AudioDevice:   *audioDevice,
+ 		})
+@@ -194,29 +225,35 @@ func main() {
+ 	}
+ 
+ 	config := sendspin.PlayerConfig{
+-		ServerAddr:     serverAddress,
+-		PlayerName:     playerName,
+-		Volume:         100,
+-		BufferMs:       *bufferMs,
+-		StaticDelayMs:  *staticDelayMs,
+-		PreferredCodec: *preferredCodec,
+-		BufferCapacity: *bufferCapacity,
+-		ClientID:       resolvedClientID,
+-		AudioDevice:    *audioDevice,
+-		MaxSampleRate:  *maxSampleRate,
+-		MaxBitDepth:    *maxBitDepth,
++		ServerAddr:         serverAddress,
++		PlayerName:         playerName,
++		Volume:             initialVolumeState.Volume,
++		Muted:              initialVolumeState.Muted,
++		BufferMs:           *bufferMs,
++		StaticDelayMs:      *staticDelayMs,
++		PreferredCodec:     *preferredCodec,
++		BufferCapacity:     *bufferCapacity,
++		ClientID:           resolvedClientID,
++		AudioDevice:        *audioDevice,
++		MaxSampleRate:      *maxSampleRate,
++		MaxBitDepth:        *maxBitDepth,
++		PersistVolumeState: volumeStore.Save,
+ 		DeviceInfo: sendspin.DeviceInfo{
+ 			ProductName:     deviceProduct,
+ 			Manufacturer:    deviceManufacturer,
+ 			SoftwareVersion: version.Version,
+ 		},
+ 		OnStateChange: func(state sendspin.PlayerState) {
++			volume := state.Volume
++			muted := state.Muted
+ 			updateTUI(ui.StatusMsg{
+ 				Codec:         state.Codec,
+ 				SampleRate:    state.SampleRate,
+ 				Channels:      state.Channels,
+ 				BitDepth:      state.BitDepth,
+ 				PlaybackState: state.State,
++				Volume:        &volume,
++				Muted:         &muted,
+ 			})
+ 			connected := state.Connected
+ 			serverLabel := serverAddress
+@@ -306,8 +343,9 @@ func handleVolumeControl(player *sendspin.Player, volumeCtrl *ui.VolumeControl)
+ 		select {
+ 		case vol := <-volumeCtrl.Changes:
+ 			log.Printf("Volume change: %d%%, muted=%v", vol.Volume, vol.Muted)
+-			player.SetVolume(vol.Volume)
+-			player.Mute(vol.Muted)
++			if err := player.SetVolumeState(vol.Volume, vol.Muted); err != nil {
++				log.Printf("Volume state change rejected: %v", err)
++			}
+ 		case <-volumeCtrl.Quit:
+ 			return
+ 		}
+diff --git a/player_state.go b/player_state.go
+new file mode 100644
+index 0000000..88538f0
+--- /dev/null
++++ b/player_state.go
+@@ -0,0 +1,247 @@
++// ABOUTME: Durable volume/mute state for safe player restarts.
++// ABOUTME: Uses validated, atomic, fsynced writes beside player.yaml.
++package main
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"runtime"
++	"sync"
++
++	"github.com/Sendspin/sendspin-go/pkg/sendspin"
++)
++
++const playerVolumeStateVersion = 1
++
++type playerVolumeState struct {
++	Version int  `json:"version"`
++	Volume  int  `json:"volume"`
++	Muted   bool `json:"muted"`
++}
++
++// Pointer fields distinguish a valid false/zero from a missing or null field.
++type playerVolumeStateDocument struct {
++	Version *int  `json:"version"`
++	Volume  *int  `json:"volume"`
++	Muted   *bool `json:"muted"`
++}
++
++func playerVolumeStatePendingPath(path string) string {
++	return path + ".pending"
++}
++
++type playerVolumeStateStore struct {
++	path   string
++	mu     sync.Mutex
++	loaded bool
++	state  playerVolumeState
++}
++
++func safePlayerVolumeState() playerVolumeState {
++	return playerVolumeState{Version: playerVolumeStateVersion, Volume: 0, Muted: false}
++}
++
++func playerVolumeStatePath(configPath string) (string, error) {
++	if configPath == "" {
++		var err error
++		configPath, err = sendspin.DefaultPlayerConfigPath()
++		if err != nil {
++			return "", err
++		}
++	}
++	return filepath.Join(filepath.Dir(configPath), "player-state.json"), nil
++}
++
++func newPlayerVolumeStateStore(path string) *playerVolumeStateStore {
++	return &playerVolumeStateStore{path: path, state: safePlayerVolumeState()}
++}
++
++func (s *playerVolumeStateStore) Load() (playerVolumeState, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++
++	safe := safePlayerVolumeState()
++	pendingPath := playerVolumeStatePendingPath(s.path)
++	if _, err := os.Stat(pendingPath); err == nil {
++		s.loaded = false
++		s.state = safe
++		return safe, fmt.Errorf("incomplete player volume state commit marked by %s", pendingPath)
++	} else if !errors.Is(err, os.ErrNotExist) {
++		s.loaded = false
++		s.state = safe
++		return safe, fmt.Errorf("inspect pending player volume state %s: %w", pendingPath, err)
++	}
++
++	data, err := os.ReadFile(s.path)
++	if errors.Is(err, os.ErrNotExist) {
++		s.loaded = false
++		s.state = safe
++		return safe, nil
++	}
++	if err != nil {
++		s.loaded = false
++		s.state = safe
++		return safe, fmt.Errorf("read %s: %w", s.path, err)
++	}
++
++	var document playerVolumeStateDocument
++	if err := json.Unmarshal(data, &document); err != nil {
++		s.loaded = false
++		s.state = safe
++		return safe, fmt.Errorf("parse %s: %w", s.path, err)
++	}
++	if document.Version == nil || document.Volume == nil || document.Muted == nil {
++		s.loaded = false
++		s.state = safe
++		return safe, fmt.Errorf("invalid %s: version, volume, and muted must all be present and non-null", s.path)
++	}
++	state := playerVolumeState{
++		Version: *document.Version,
++		Volume:  *document.Volume,
++		Muted:   *document.Muted,
++	}
++	if state.Version != playerVolumeStateVersion {
++		s.loaded = false
++		s.state = safe
++		return safe, fmt.Errorf("unsupported player volume state version %d", state.Version)
++	}
++	if err := validatePlayerVolume(state.Volume); err != nil {
++		s.loaded = false
++		s.state = safe
++		return safe, fmt.Errorf("invalid %s: %w", s.path, err)
++	}
++
++	s.loaded = true
++	s.state = state
++	return state, nil
++}
++
++func (s *playerVolumeStateStore) Save(volume int, muted bool) error {
++	if err := validatePlayerVolume(volume); err != nil {
++		return err
++	}
++
++	s.mu.Lock()
++	defer s.mu.Unlock()
++
++	state := playerVolumeState{
++		Version: playerVolumeStateVersion,
++		Volume:  volume,
++		Muted:   muted,
++	}
++	if s.loaded && s.state == state {
++		if _, err := os.Stat(playerVolumeStatePendingPath(s.path)); errors.Is(err, os.ErrNotExist) {
++			return nil
++		} else if err != nil {
++			return fmt.Errorf("inspect pending player volume state: %w", err)
++		}
++		// A pending marker means the previous publication was uncertain. Rewrite
++		// even an identical state so recovery becomes durable and unambiguous.
++	}
++
++	data, err := json.Marshal(state)
++	if err != nil {
++		return fmt.Errorf("marshal player volume state: %w", err)
++	}
++	data = append(data, '\n')
++	if err := atomicWritePlayerVolumeState(s.path, data); err != nil {
++		return err
++	}
++
++	s.state = state
++	s.loaded = true
++	return nil
++}
++
++func validatePlayerVolume(volume int) error {
++	if volume < 0 || volume > 100 {
++		return fmt.Errorf("volume must be between 0 and 100, got %d", volume)
++	}
++	return nil
++}
++
++func atomicWritePlayerVolumeState(path string, data []byte) error {
++	dir := filepath.Dir(path)
++	if err := os.MkdirAll(dir, 0o700); err != nil {
++		return fmt.Errorf("create player state directory %s: %w", dir, err)
++	}
++
++	// A durable marker makes every uncertain publication fail closed. Load()
++	// refuses the state file while this marker exists. The marker is removed
++	// only after the replacement state and its directory entry are durable.
++	pendingPath := playerVolumeStatePendingPath(path)
++	if err := writeSyncedTempAndRename(pendingPath, []byte("pending\n"), ".player-state-pending-*.tmp"); err != nil {
++		return fmt.Errorf("publish player volume state pending marker: %w", err)
++	}
++	if err := syncPlayerStateDirectory(dir); err != nil {
++		return fmt.Errorf("sync pending player volume state marker: %w", err)
++	}
++
++	if err := writeSyncedTempAndRename(path, data, ".player-state-*.tmp"); err != nil {
++		return fmt.Errorf("publish player volume state: %w", err)
++	}
++	if err := syncPlayerStateDirectory(dir); err != nil {
++		// Keep the marker. Runtime state remains unchanged, and any restart will
++		// reject the uncertain file and establish safe volume 0.
++		return fmt.Errorf("sync published player volume state: %w", err)
++	}
++
++	if err := os.Remove(pendingPath); err != nil {
++		return fmt.Errorf("clear player volume state pending marker: %w", err)
++	}
++	// At this point the new state was already durably published. If syncing the
++	// marker removal fails, a crash can only reveal either the new state or the
++	// still-durable marker (which Load fails safe to 0). Both outcomes are safe,
++	// so do not report a false rejection after publication.
++	_ = syncPlayerStateDirectory(dir)
++	return nil
++}
++
++func writeSyncedTempAndRename(path string, data []byte, pattern string) error {
++	dir := filepath.Dir(path)
++	tmp, err := os.CreateTemp(dir, pattern)
++	if err != nil {
++		return fmt.Errorf("create temporary file: %w", err)
++	}
++	tmpPath := tmp.Name()
++	defer func() {
++		_ = tmp.Close()
++		_ = os.Remove(tmpPath)
++	}()
++
++	if err := tmp.Chmod(0o600); err != nil {
++		return fmt.Errorf("set temporary file permissions: %w", err)
++	}
++	if _, err := tmp.Write(data); err != nil {
++		return fmt.Errorf("write temporary file: %w", err)
++	}
++	if err := tmp.Sync(); err != nil {
++		return fmt.Errorf("sync temporary file: %w", err)
++	}
++	if err := tmp.Close(); err != nil {
++		return fmt.Errorf("close temporary file: %w", err)
++	}
++	if err := os.Rename(tmpPath, path); err != nil {
++		return fmt.Errorf("rename temporary file: %w", err)
++	}
++	return nil
++}
++
++func syncPlayerStateDirectory(dir string) error {
++	// Windows cannot sync directories; rename provides the available guarantee.
++	if runtime.GOOS == "windows" {
++		return nil
++	}
++	dirFile, err := os.Open(dir)
++	if err != nil {
++		return fmt.Errorf("open directory: %w", err)
++	}
++	defer dirFile.Close()
++	if err := dirFile.Sync(); err != nil {
++		return fmt.Errorf("sync directory: %w", err)
++	}
++	return nil
++}
+diff --git a/player_state_integration_test.go b/player_state_integration_test.go
+new file mode 100644
+index 0000000..8ac580b
+--- /dev/null
++++ b/player_state_integration_test.go
+@@ -0,0 +1,164 @@
++// ABOUTME: End-to-end regression for volume preservation across player restarts.
++// ABOUTME: Exercises durable state, protocol handshake, and server volume commands.
++package main
++
++import (
++	"fmt"
++	"net"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/Sendspin/sendspin-go/pkg/protocol"
++	"github.com/Sendspin/sendspin-go/pkg/sendspin"
++)
++
++type restartTestOutput struct{}
++
++func (*restartTestOutput) Open(sampleRate, channels, bitDepth int) error { return nil }
++func (*restartTestOutput) Write(samples []int32) error                   { return nil }
++func (*restartTestOutput) Close() error                                  { return nil }
++func (*restartTestOutput) SetVolume(volume int)                          {}
++func (*restartTestOutput) SetMuted(muted bool)                           {}
++
++func TestPlayerRestartRestoresPersistedVolumeBeforeHandshake(t *testing.T) {
++	server, err := sendspin.NewServer(sendspin.ServerConfig{
++		Port:   0,
++		Name:   "Restart Volume Test Server",
++		Source: sendspin.NewTestTone(48000, 2),
++	})
++	if err != nil {
++		t.Fatalf("NewServer: %v", err)
++	}
++	events, unsubscribe := server.Group().Subscribe()
++	defer unsubscribe()
++
++	serverErr := make(chan error, 1)
++	go func() { serverErr <- server.Start() }()
++	defer func() {
++		server.Stop()
++		select {
++		case err := <-serverErr:
++			if err != nil {
++				t.Errorf("server stopped with error: %v", err)
++			}
++		case <-time.After(5 * time.Second):
++			t.Error("server stop timeout")
++		}
++	}()
++
++	var addr *net.TCPAddr
++	deadline := time.Now().Add(3 * time.Second)
++	for time.Now().Before(deadline) {
++		if current, ok := server.Addr().(*net.TCPAddr); ok && current != nil {
++			addr = current
++			break
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++	if addr == nil {
++		t.Fatal("server did not bind a port")
++	}
++	serverAddress := fmt.Sprintf("127.0.0.1:%d", addr.Port)
++	statePath := filepath.Join(t.TempDir(), "player-state.json")
++
++	connect := func() (*sendspin.Player, playerVolumeState) {
++		store := newPlayerVolumeStateStore(statePath)
++		state, err := store.Load()
++		if err != nil {
++			t.Fatalf("Load volume state: %v", err)
++		}
++		if err := store.Save(state.Volume, state.Muted); err != nil {
++			t.Fatalf("persist startup volume state: %v", err)
++		}
++		player, err := sendspin.NewPlayer(sendspin.PlayerConfig{
++			ServerAddr:         serverAddress,
++			PlayerName:         "Restart Volume Test Player",
++			ClientID:           "restart-volume-test-player",
++			Volume:             state.Volume,
++			Muted:              state.Muted,
++			MaxSampleRate:      48000,
++			MaxBitDepth:        16,
++			Output:             &restartTestOutput{},
++			PersistVolumeState: store.Save,
++		})
++		if err != nil {
++			t.Fatalf("NewPlayer: %v", err)
++		}
++		if err := player.Connect(); err != nil {
++			t.Fatalf("Connect: %v", err)
++		}
++		return player, state
++	}
++
++	waitState := func() sendspin.ClientStateChangedEvent {
++		deadline := time.After(3 * time.Second)
++		for {
++			select {
++			case event := <-events:
++				if state, ok := event.(sendspin.ClientStateChangedEvent); ok {
++					return state
++				}
++			case <-deadline:
++				t.Fatal("timed out waiting for client/state")
++			}
++		}
++	}
++	waitVolume := func(want int) sendspin.ClientStateChangedEvent {
++		deadline := time.Now().Add(3 * time.Second)
++		for time.Now().Before(deadline) {
++			state := waitState()
++			if state.Volume == want {
++				return state
++			}
++		}
++		t.Fatalf("timed out waiting for client volume %d", want)
++		return sendspin.ClientStateChangedEvent{}
++	}
++	waitLeft := func() {
++		deadline := time.After(3 * time.Second)
++		for {
++			select {
++			case event := <-events:
++				if _, ok := event.(sendspin.ClientLeftEvent); ok {
++					return
++				}
++			case <-deadline:
++				t.Fatal("timed out waiting for client disconnect")
++			}
++		}
++	}
++
++	first, firstState := connect()
++	if firstState.Volume != 0 {
++		t.Fatalf("first startup fallback volume = %d, want safe 0", firstState.Volume)
++	}
++	initialReport := waitState()
++	if initialReport.Volume != 0 {
++		t.Fatalf("first handshake volume = %d, want safe 0", initialReport.Volume)
++	}
++
++	if err := initialReport.Client.Send("server/command", protocol.ServerCommandMessage{
++		Player: &protocol.PlayerCommand{Command: "volume", Volume: 37},
++	}); err != nil {
++		t.Fatalf("send volume command: %v", err)
++	}
++	updatedReport := waitVolume(37)
++	if updatedReport.Volume != 37 {
++		t.Fatalf("updated client volume = %d, want 37", updatedReport.Volume)
++	}
++	if err := first.Close(); err != nil {
++		t.Fatalf("close first player: %v", err)
++	}
++	waitLeft()
++
++	second, restoredState := connect()
++	defer second.Close()
++	if restoredState.Volume != 37 {
++		t.Fatalf("restored disk volume = %d, want 37", restoredState.Volume)
++	}
++	restartReport := waitState()
++	if restartReport.Volume != 37 {
++		t.Fatalf("restart handshake volume = %d, want persisted 37", restartReport.Volume)
++	}
++}
+diff --git a/player_state_test.go b/player_state_test.go
+new file mode 100644
+index 0000000..9b02dd9
+--- /dev/null
++++ b/player_state_test.go
+@@ -0,0 +1,131 @@
++// ABOUTME: Tests durable player volume/mute state across process restarts.
++// ABOUTME: Guards safe silent fallback, validation, and atomic persistence.
++package main
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestPlayerVolumeStatePathLivesBesideConfig(t *testing.T) {
++	got, err := playerVolumeStatePath(filepath.Join("tmp", "sendspin", "player.yaml"))
++	if err != nil {
++		t.Fatalf("playerVolumeStatePath: %v", err)
++	}
++	want := filepath.Join("tmp", "sendspin", "player-state.json")
++	if got != want {
++		t.Fatalf("state path = %q, want %q", got, want)
++	}
++}
++
++func TestPlayerVolumeStateStoreMissingDefaultsToSilent(t *testing.T) {
++	store := newPlayerVolumeStateStore(filepath.Join(t.TempDir(), "player-state.json"))
++	state, err := store.Load()
++	if err != nil {
++		t.Fatalf("Load missing state: %v", err)
++	}
++	if state.Volume != 0 || state.Muted {
++		t.Fatalf("missing state = %+v, want safe volume 0 and unmuted", state)
++	}
++}
++
++func TestPlayerVolumeStateStoreRoundTrip(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "nested", "player-state.json")
++	store := newPlayerVolumeStateStore(path)
++	if err := store.Save(37, true); err != nil {
++		t.Fatalf("Save: %v", err)
++	}
++
++	reloaded := newPlayerVolumeStateStore(path)
++	state, err := reloaded.Load()
++	if err != nil {
++		t.Fatalf("Load: %v", err)
++	}
++	if state.Volume != 37 || !state.Muted {
++		t.Fatalf("reloaded state = %+v, want volume 37 and muted", state)
++	}
++
++	info, err := os.Stat(path)
++	if err != nil {
++		t.Fatalf("Stat: %v", err)
++	}
++	if got := info.Mode().Perm(); got != 0o600 {
++		t.Fatalf("state mode = %#o, want 0600", got)
++	}
++	matches, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".player-state-*.tmp"))
++	if err != nil {
++		t.Fatalf("Glob: %v", err)
++	}
++	if len(matches) != 0 {
++		t.Fatalf("temporary state files left behind: %v", matches)
++	}
++}
++
++func TestPlayerVolumeStateStoreRejectsUnsafeData(t *testing.T) {
++	tests := []struct {
++		name string
++		data string
++	}{
++		{name: "malformed", data: "not-json"},
++		{name: "missing version", data: `{"volume":100,"muted":false}`},
++		{name: "missing volume", data: `{"version":1,"muted":false}`},
++		{name: "missing muted", data: `{"version":1,"volume":100}`},
++		{name: "null muted", data: `{"version":1,"volume":100,"muted":null}`},
++		{name: "too loud", data: `{"version":1,"volume":101,"muted":false}`},
++		{name: "negative", data: `{"version":1,"volume":-1,"muted":false}`},
++		{name: "unknown version", data: `{"version":2,"volume":20,"muted":false}`},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			path := filepath.Join(t.TempDir(), "player-state.json")
++			if err := os.WriteFile(path, []byte(tc.data), 0o600); err != nil {
++				t.Fatalf("seed: %v", err)
++			}
++			store := newPlayerVolumeStateStore(path)
++			state, err := store.Load()
++			if err == nil {
++				t.Fatal("Load accepted unsafe state")
++			}
++			if state.Volume != 0 || state.Muted {
++				t.Fatalf("unsafe state fallback = %+v, want safe volume 0 and unmuted", state)
++			}
++		})
++	}
++}
++
++func TestPlayerVolumeStateStoreRejectsOutOfRangeSave(t *testing.T) {
++	store := newPlayerVolumeStateStore(filepath.Join(t.TempDir(), "player-state.json"))
++	for _, volume := range []int{-1, 101} {
++		if err := store.Save(volume, false); err == nil {
++			t.Fatalf("Save(%d) succeeded, want validation error", volume)
++		}
++	}
++}
++
++func TestPlayerVolumeStateStorePendingCommitFailsSafe(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "player-state.json")
++	if err := os.WriteFile(path, []byte(`{"version":1,"volume":100,"muted":false}`), 0o600); err != nil {
++		t.Fatalf("seed state: %v", err)
++	}
++	if err := os.WriteFile(playerVolumeStatePendingPath(path), []byte("pending\n"), 0o600); err != nil {
++		t.Fatalf("seed pending marker: %v", err)
++	}
++
++	store := newPlayerVolumeStateStore(path)
++	state, err := store.Load()
++	if err == nil {
++		t.Fatal("Load accepted state whose commit marker was still pending")
++	}
++	if state.Volume != 0 || state.Muted {
++		t.Fatalf("pending state fallback = %+v, want safe volume 0 and unmuted", state)
++	}
++
++	if err := store.Save(state.Volume, state.Muted); err != nil {
++		t.Fatalf("save safe recovery: %v", err)
++	}
++	if _, err := os.Stat(playerVolumeStatePendingPath(path)); !os.IsNotExist(err) {
++		t.Fatalf("pending marker remains after safe recovery: %v", err)
++	}
++}
