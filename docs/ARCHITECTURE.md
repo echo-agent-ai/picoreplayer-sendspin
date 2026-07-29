@@ -72,11 +72,13 @@ Contains:
 
 ```text
 /var/www/cgi-bin/sendspin.cgi
-/usr/local/share/pcp-sendspin/pcp-functions   # exact upstream file plus one navigation patch
-/usr/local/tce.installed/pcp-sendspin-www     # deterministic live-navigation installer
+/usr/local/bin/pcp-sendspin-log-view              # fixed-path bounded/redacted renderer
+/usr/local/share/pcp-sendspin/pcp-functions      # exact upstream file plus navigation patch
+/usr/local/share/pcp-sendspin/diag_logs.cgi       # exact upstream file plus Sendspin-log patch
+/usr/local/tce.installed/pcp-sendspin-www          # deterministic post-link installer
 ```
 
-The pCP navigation is hardcoded. The builder extracts `pcp-functions` from the exact stock web extension, applies a narrow patch that adds one Sendspin tab, and refuses to continue if the expected original block is absent or appears more than once. Tiny Core 16 links TCZ payloads into the live filesystem concurrently, so the custom extension deliberately does not contain a second `/var/www/cgi-bin/pcp-functions`: that would race the stock web extension and make the winning navigation nondeterministic. After all payloads have been linked, the extension's `tce.installed` hook atomically points the live path at the uniquely staged patched file. This coupling and post-load behavior are explicit and tested.
+The pCP navigation and diagnostics log list are hardcoded. The builder derives both staged files from the exact stock web extension, applies narrow fail-closed patches, and refuses to continue if any expected original block is absent, duplicated, or already patched. Tiny Core 16 links TCZ payloads into the live filesystem concurrently, so the custom extension deliberately contains neither `/var/www/cgi-bin/pcp-functions` nor `/var/www/cgi-bin/diag_logs.cgi`: duplicate live paths would race the stock web extension. After all payloads have been linked, the extension's `tce.installed` hook preflights both staged payloads, creates temporary links, and atomically replaces each live path. This coupling and post-load behavior are explicit and tested.
 
 ## Mutable state
 
@@ -127,6 +129,8 @@ Instead, the page:
 - asks the real Sendspin binary, running as `tc:staff`, to parse each generated configuration and reach a deliberate loopback connection failure before replacing the active file (the player's device-list mode exits before parsing configuration);
 - HTML-escapes every reflected value;
 - writes YAML atomically through a temporary file and rename.
+
+The derived diagnostics page remains part of pCP's stock CGI stack and therefore still uses pCP's upstream query parser; this project does not claim to replace or generally harden that parser. The added log path is nevertheless constrained after parsing: the requested selection must equal one of the page's generated log names, and the Sendspin branch invokes a fixed command that accepts no path argument. Its helper tails at most 65,536 raw bytes, redacts common credentials, and escapes textarea-breaking characters. The raw Sendspin log is excluded from pCP's Pastebin action.
 
 ## Build pipeline
 
