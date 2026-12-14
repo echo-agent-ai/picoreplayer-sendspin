@@ -73,6 +73,13 @@ the selected input read-only outside source and output. A detached build never
 mounts a private key. An ordinary build never creates one.
 Earlier C++ image profiles require their matching archived sources and wrapper.
 
+To reproduce the hosted `.3` image byte for byte, run the wrapper from the
+validated source extraction (including its file modes) and use a fresh runtime
+cache with `umask 022`. If reusing downloads, set the cached `cpp-runtime-16/*.tcz`
+files to mode `0644` in a separate cache copy. `debugfs` preserves their modes:
+`0664` produced an identical signed bundle but different filesystem and image
+hashes. Compare both image hashes with `output` in the published manifest.
+
 Output set (prefix `piCorePlayer11.1.0-sendspin-cpp-cli-v1.0.1-pcp.1-web-updates.3-arm64`):
 `.img.xz`, `.pcpsu`, `.manifest.json`, `.rebuild-source.tar.gz` and `SHA256SUMS`.
 Run `sha256sum -c SHA256SUMS` in that output directory. The source bundle excludes
