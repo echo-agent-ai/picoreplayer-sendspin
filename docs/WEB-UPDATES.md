@@ -4,9 +4,9 @@
 
 The [`.2` build record](BUILD-RECORD-11.1.0-WEB-UPDATES.2.md) covers the
 previous signed release. The `.3` source adds online checks to the replaceable
-Sendspin page. It uses the same fixed updater as `.1` and `.2`. The local
-`.3` rehearsal uses disposable trust; installed cards need the approved
-production-signed bundle. See [GitHub releases](GITHUB-RELEASES.md) for the
+Sendspin page. It uses the same fixed updater as `.1` and `.2`. Use the
+[production-signed `.3` bundle](https://github.com/echo-agent-ai/picoreplayer-sendspin/releases/tag/cpp-cli-v1.0.1-pcp.1-web-updates.3)
+for installed cards. See [GitHub releases](GITHUB-RELEASES.md) for the
 maintainer procedure.
 
 ## Guided numeric-code pairing

@@ -16,18 +16,19 @@ The current source profile is **piCorePlayer 11.1.0 64-bit + Sendspin C++ CLI `v
 
 ## Status
 
-**Online update source (`web-updates.3`):** `.3` adds **Check for updates** to
+**Online updates (`web-updates.3`):** `.3` adds **Check for updates** to
 the replaceable Sendspin page. It does not change the pinned player or the
-fixed updater. Once an approved signed `.3` is published, `.1` and `.2`
-owners upload it once in **Updates and recovery**, install, then choose when
+fixed updater. On `.1` or `.2`, download the [signed `.3` bundle](https://github.com/echo-agent-ai/picoreplayer-sendspin/releases/tag/cpp-cli-v1.0.1-pcp.1-web-updates.3),
+upload the `.pcpsu` once in **Updates and recovery**, install, then choose when
 to reboot. For subsequent releases use **Check for updates → Download and
 verify → Install update**. Installation selects the next boot; it does not
 reboot or stop playback. Cancel before reboot or use the fixed recovery page
 to roll back. Earlier cards without the fixed updater require an updater-aware
 image. See [Web updates](docs/WEB-UPDATES.md) for signing and recovery.
 Local tests use disposable signing keys; their bundles are not for installed devices.
-See [GitHub releases](docs/GITHUB-RELEASES.md) for daily discovery, manual
-trials and the maintainer approval required before signing.
+GitHub checks daily for newer stable CLI releases. Passing candidates are
+signed and published automatically. See [GitHub releases](docs/GITHUB-RELEASES.md)
+for the checks, signing restrictions and manual trials.
 
 **2026-12-13:** `cpp-web-updates.2` upgrades the player. For an existing
 `cpp-web-updates.1` installation use the signed `.pcpsu` in **Sendspin → Updates
@@ -59,7 +60,7 @@ The structurally verified `.5` candidate is published locally at `build/releases
 
 The preceding `.dropdown.5-diagnostics.1` image retains the exact `.5` player binary and runtime `software_version`, while adding `/var/log/sendspin-player.log` to pCP's existing diagnostics log selector. That structurally verified image remains at `build/releases/equalizer-dropdown.5-diagnostics.1/image/`; its compressed SHA-256 is `9ab1b3ab4c554bee7d4b652da6bacb29fdb7803540d1aae66bc7772721a2fcaa`.
 
-`build/` is intentionally excluded from Git. For approved online updates, the
+`build/` is intentionally excluded from Git. For online updates, the
 public release carries the signed `.pcpsu`, provenance, rebuild source and
 checksums, not the full image.
 
