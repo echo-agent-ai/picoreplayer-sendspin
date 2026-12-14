@@ -1,4 +1,5 @@
 #!/bin/sh
+# Fixed shared diagnostics integration, outside replaceable release payloads.
 set -eu
 
 LOGFILE="/var/log/sendspin-player.log"

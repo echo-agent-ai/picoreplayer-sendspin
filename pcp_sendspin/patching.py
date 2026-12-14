@@ -239,6 +239,11 @@ if [ -x /usr/local/etc/init.d/sendspin ] && [ -f /etc/sysconfig/tcedir/sendspin/
 \techo -n "${BLUE}Starting Sendspin...${NORMAL}"
 \tif /usr/local/etc/init.d/sendspin boot; then
 \t\techo " ${GREEN}Done.${NORMAL}"
+\t\tif [ -x /usr/local/bin/pcp-sendspin-watchdog ]; then
+\t\t\tstart-stop-daemon --start --quiet -b -m -p /var/run/sendspin-watchdog.pid -- /usr/local/bin/pcp-sendspin-watchdog
+\t\telse
+\t\t\techo "${RED}Sendspin watchdog is missing; a crashed player will stay down until manual start or reboot.${NORMAL}"
+\t\tfi
 \telse
 \t\techo " ${RED}Failed.${NORMAL}"
 \tfi

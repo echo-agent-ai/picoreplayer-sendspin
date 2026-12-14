@@ -1,5 +1,90 @@
 # Hardware validation
 
+## Online updates — spare-card trial, not yet performed
+
+After an approved `.3` and an actual newer release exist, retain the original
+card and run this on a spare `.1` or `.2` card. Do not use a local test-signed
+bundle or replace the production trust key.
+
+- [ ] Record the Pi/DAC, Music Assistant version, starting release, paired
+  identity, volume and mute. Play at a safe level.
+- [ ] Upload the approved `.3` in **Updates and recovery**. Install it, check
+  that music continues, then explicitly reboot and confirm `.3` is running.
+- [ ] In **Sendspin**, check, download and verify the newer published bundle.
+  Confirm its release, install it, cancel the pending change, and confirm the
+  current release and playback are unchanged.
+- [ ] Install again. Reboot only from the explicit control; verify pairing,
+  initial gain/mute and audible DAC playback. Use the fixed recovery page
+  to roll back, reboot, and repeat those checks.
+
+Record release tags, public asset checksums and observed results here. A
+network-isolated browser with simulated boots cannot verify public delivery,
+booting from the SD card, or DAC output.
+
+## Web updates and guided pairing — physical checks pending
+
+The new `cpp-cli-web-updates.1` profile has isolated exact-runtime/browser
+verification for signed upload, explicit reboot selection, rollback, independent
+recovery and encrypted numeric-code pairing. Simulated boot boundaries do not
+prove SD-card power-loss recovery or a physical Pi reboot.
+
+- [ ] Flash the new image on a spare card, verify initial disabled state and the
+  Updates link. Retain the earlier cards/images for recovery.
+- [ ] Record the installed Music Assistant NIGHTLY version; complete the guide
+  with audible DAC playback, checking no restart on Show pairing code.
+- [ ] Upload a future distinct compatible signed release, install, reboot and
+  roll back. Confirm settings, device identity, trust, volume and mute survive.
+- [ ] Verify the fixed recovery URL after a failed replaceable settings page.
+
+Arthur's report that NIGHTLY pairing appears to work is useful feedback, not a
+complete physical update/rollback or DAC acceptance receipt.
+
+## C++ CLI candidate — spare-card checks pending
+
+**2026-10-13 observation:** Arthur booted the C++ image and reported a running
+player, startup readiness and successful mDNS discovery of Music Assistant
+2.10.6. The encrypted handshake then fails because the server omits
+`psk_category`. Playback, equalization and physical gain/mute checks remain
+unverified. See [MA compatibility](MA-COMPATIBILITY.md).
+
+First C++ image: `build/releases/cpp.1/image/`.
+Compressed SHA-256: `dd292e719dcdd26d578104de9fffe46b8c5f955767141447282a80c275985568`.
+CLI reports `0.3.0-pcp.1+05f99441`; the web build stamp is
+`cpp-cli-v0.3.0-pcp.1`. Host evidence is in
+[`BUILD-RECORD-11.1.0-CPP.1.md`](BUILD-RECORD-11.1.0-CPP.1.md).
+The image has now booted on Arthur's Pi; the server compatibility blocker
+prevents completing the physical audio checks.
+
+- [ ] Verify the adjacent `SHA256SUMS` and flash a spare card; retain `.dropdown.4` for rollback.
+- [ ] Record Pi/DAC, Music Assistant version and network. Confirm the server supports this encrypted SDK; host interop used strict aiosendspin 10.0.0, and 9.1.1 lacks a required handshake field.
+- [ ] Boot with Sendspin disabled; verify Squeezelite enabled/running blocks Start.
+- [ ] Configure pCP's IQaudio output/equalizer, including the documented disable/reboot/enable/reboot recovery if needed. Save the actual enumerated PCM identifier.
+- [ ] Confirm audible EQ changes on the EQ PCM and deliberate bypass on the physical DAC.
+- [ ] Confirm fresh startup is silent at 0%, then set a safe low volume. Verify restart, reboot and recovery preserve acknowledged gain/mute before first audio.
+- [ ] Token-pair from the protected web action. Save/reboot retain identity and trust; reset removes trust while retaining identity, and re-pairing succeeds.
+- [ ] With an empty server field, verify LAN mDNS discovery, server/network recovery and explicit-stop watchdog suppression.
+- [ ] Verify native buffer (10–2000 ms), hardware latency compensation (0–5000 ms, larger delivers earlier), effective delay display and multiroom synchronization.
+- [ ] Inspect bounded diagnostics and confirm no token appears in ordinary page loads or logs.
+
+The private state is `sendspin/cpp-state/`; historical Go identity/delay values
+are not migrated. Do not mark these physical checks passed from host PCM capture.
+
+## Encrypted candidate — hardware checks pending
+
+`v0.1.1-pcp-encrypted.1` has independent encrypted-protocol and virtual ALSA
+evidence. It has not yet been flashed or tested on the physical Pi. On a spare
+card, record the image hash, Pi/DAC, Music Assistant version and results for:
+
+- boot, network setup and Squeezelite exclusion;
+- encrypted connection shown in Music Assistant with legacy clients disabled;
+- token pairing from the pCP page, then playback with **Require pairing** enabled;
+- audible playback through the physical DAC and the existing equalizer path;
+- unchanged device identity and pairing after Save and reboot;
+- reconnect after a network/server interruption, and multiroom synchronization;
+- unpair/reset and pairing again without regenerating device identity.
+
+Keep the hardware-proven `.dropdown.4` card and release set for rollback.
+
 Initial Raspberry Pi 4B boot and networking results were recorded on 2026-07-25. Replacement IQaudio DAC Pro/XLR hardware was subsequently validated on 2026-07-28: Sendspin playback and audible ALSA equalization both worked after completing pCP's full equalizer lifecycle. Arthur reported that the result worked better than Squeezelite.
 
 ## Latest successful hardware identity

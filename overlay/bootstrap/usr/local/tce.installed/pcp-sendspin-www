@@ -1,6 +1,6 @@
 #!/bin/sh
 
-# Tiny Core adds extensions to the live filesystem in parallel. Install the
+# Fixed bootstrap hook: Tiny Core links extensions in parallel. Install the
 # patched stock web files only after every extension payload has been linked,
 # so the stock web extension cannot win a duplicate-path race.
 set -eu

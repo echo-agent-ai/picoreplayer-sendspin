@@ -1,0 +1,62 @@
+Output devices (-o):
+  null      discard audio; needs no sound card at all
+  stdout    raw interleaved PCM on stdout, e.g. | aplay -f cd
+  -         alias for stdout
+
+How -o reads its argument, in this order:
+  1. one of the reserved names above;
+  2. <backend>:<device>, split on the FIRST colon, where <backend> is one
+     of: null, stdout, alsa;
+     ALSA device names carry their own colons, which is why the split is on
+     the first one -- -o alsa:hw:2,0 is the alsa backend playing hw:2,0;
+  3. anything else is an ALSA PCM name, so -o hw:2,0 and -o default keep
+     working with no prefix at all.
+
+ALSA PCMs on this host (any of these names can follow -o):
+  fixture
+      Isolated ALSA output
+      rates:    22050 32000 44100 48000 88200 96000 176400 192000
+      formats:  S8 S16_LE S24_3LE S32_LE
+      channels: 1 2 4 6 8
+  equal
+      ALSA Equalizer fixture
+      rates:    22050 32000 44100 48000 88200 96000 176400 192000
+      formats:  S8 S16_LE S24_3LE S32_LE
+      channels: 1 2 4 6 8
+
+Hardware PCMs also accept the short hw:<card>,<device> and
+plughw:<card>,<device> forms -- plughw converts rates and formats the
+device itself will not take.
+
+The rates, formats and channel counts above are what each PCM accepts
+directly. A plug-style PCM -- default, plughw:, and most named PCMs from a
+sound server -- reports nearly everything because the plug layer converts,
+so its list says little about the hardware behind it. Only the formats
+sendspin-cli can emit are shown: S8, S16_LE, S24_3LE, S32_LE.
+
+Input devices (--input):
+  null      silence; needs no sound card at all
+  tone      a 440 Hz test tone, for checking the path to a server
+
+--input reads its argument the way -o does: one of the names above, or
+<backend>:<device> split on the first colon, where <backend> is one of:
+null, tone, alsa.
+Anything else is an ALSA PCM name, so --input hw:1,0 and --input default
+work with no prefix at all.
+
+ALSA capture PCMs on this host (any of these names can follow --input):
+  fixture
+      Isolated ALSA output
+      rates:    8000 16000 22050 32000 44100 48000 88200 96000 176400 192000
+      formats:  S16_LE S24_3LE S32_LE
+      channels: 1 2 4 6 8
+  equal
+      ALSA Equalizer fixture
+      rates:    8000 16000 22050 32000 44100 48000 88200 96000 176400 192000
+      formats:  S16_LE S24_3LE S32_LE
+      channels: 1 2 4 6 8
+
+A capture stream runs at one format for the whole run: 48000 Hz, 2
+channels, S16_LE where the PCM takes it, else the nearest it does take. A
+plug-style PCM -- default, plughw: -- converts, so it takes the preferred
+format whatever the hardware behind it captures.

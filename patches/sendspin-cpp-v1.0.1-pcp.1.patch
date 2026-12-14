@@ -1,0 +1,130 @@
+--- a/include/sendspin/client.h
++++ b/include/sendspin/client.h
+@@ -585,6 +585,10 @@
+     // Queries
+     // ========================================
+ 
++    /// Offline appliance management, before starting protocol threads.
++    bool prepare_local_identity(bool create);
++    bool reset_local_pairings();
++
+     /// @brief Returns the client's cryptographic identity string.
+     /// This is base64url(X25519 public key), 43 chars: the Sendspin client_id.
+     /// Generated on first boot and persisted via the persistence provider.
+@@ -1022,7 +1026,7 @@
+     /// or wrong-length stored key is discarded and a fresh identity generated in its place (the
+     /// device must then re-pair). identity_ is left null on false and the caller (start()) must
+     /// not proceed.
+-    bool load_or_generate_identity();
++    bool load_or_generate_identity(bool create = true);
+ 
+     /// @brief Loads the last played server_id from persistence
+     void load_last_played_server();
+--- a/include/sendspin/player_role.h
++++ b/include/sendspin/player_role.h
+@@ -136,6 +136,9 @@
+     /// @brief Called when the volume is changed by the server
+     virtual void on_volume_changed(uint8_t /*volume*/) {}
+ 
++    /// Accepts a combined gain change before the role publishes it; false keeps the old state.
++    virtual bool accept_volume_and_mute(uint8_t /*volume*/, bool /*muted*/) { return true; }
++
+     /// @brief Called when the mute state is changed by the server
+     virtual void on_mute_changed(bool /*muted*/) {}
+ 
+--- a/src/client.cpp
++++ b/src/client.cpp
+@@ -1845,7 +1845,23 @@
+ // Persistence & identity
+ // ============================================================================
+ 
+-bool SendspinClient::load_or_generate_identity() {
++bool SendspinClient::prepare_local_identity(bool create) {
++    if (this->lifecycle_.load(std::memory_order_relaxed) != LifecycleState::STOPPED ||
++        !this->load_or_generate_identity(create)) return false;
++    if (!create) return true;
++    this->record_store_ = std::make_unique<RecordStore>(this->persistence_provider_, this->config_);
++    this->identity_provider_ = this->persistence_provider_;
++    return this->record_store_->persist_records();
++}
++
++bool SendspinClient::reset_local_pairings() {
++    if (this->lifecycle_.load(std::memory_order_relaxed) != LifecycleState::STOPPED ||
++        !this->identity_ || !this->persistence_provider_) return false;
++    this->record_store_ = std::make_unique<RecordStore>(this->persistence_provider_, this->config_);
++    return this->record_store_->clear_records();
++}
++
++bool SendspinClient::load_or_generate_identity(bool create) {
+     if (this->persistence_provider_ != nullptr) {
+         std::array<uint8_t, persistence_keys::KEYPAIR_SIZE> priv_bytes{};
+         const auto saved_len =
+@@ -1874,6 +1890,8 @@
+         }
+     }
+ 
++    if (!create) return false;
++
+     // No saved key, or the saved key was invalid: generate a new one.
+     auto generated = Identity::generate();
+     if (!generated.has_value()) {
+--- a/src/player_role.cpp
++++ b/src/player_role.cpp
+@@ -632,9 +632,14 @@
+     if (have_command && cmd_msg.player.has_value()) {
+         const ServerPlayerCommandObject& player_cmd = cmd_msg.player.value();
+ 
++        const bool set_volume = player_cmd.volume.has_value() && this->volume_adjustable;
++        const bool set_mute = player_cmd.mute.has_value() && this->mute_adjustable;
++        const bool accepted = !(set_volume || set_mute) || !this->listener ||
++            this->listener->accept_volume_and_mute(set_volume ? *player_cmd.volume : this->volume,
++                                                   set_mute ? *player_cmd.mute : this->muted);
+         if (player_cmd.volume.has_value() && !this->volume_adjustable) {
+             SS_LOGD(TAG, "Ignoring volume: not in supported_commands");
+-        } else if (player_cmd.volume.has_value()) {
++        } else if (set_volume && accepted) {
+             this->update_volume(player_cmd.volume.value());
+             if (this->listener) {
+                 this->listener->on_volume_changed(player_cmd.volume.value());
+@@ -643,7 +648,7 @@
+ 
+         if (player_cmd.mute.has_value() && !this->mute_adjustable) {
+             SS_LOGD(TAG, "Ignoring mute: not in supported_commands");
+-        } else if (player_cmd.mute.has_value()) {
++        } else if (set_mute && accepted) {
+             this->update_muted(player_cmd.mute.value());
+             if (this->listener) {
+                 this->listener->on_mute_changed(player_cmd.mute.value());
+--- a/src/record_store.cpp
++++ b/src/record_store.cpp
+@@ -419,6 +419,18 @@
+     return true;
+ }
+ 
++bool RecordStore::clear_records() {
++    {
++        std::lock_guard<std::mutex> lock(this->mutex_);
++        this->records_.clear();
++        for (size_t slot = 0; slot < this->max_records_; ++slot) {
++            this->mark_slot_dirty_locked(static_cast<uint8_t>(slot));
++        }
++        this->order_dirty_ = true;
++    }
++    return this->persist_records();
++}
++
+ bool RecordStore::persist_records() {
+     // What is owed as of this call; see the locking note above encode_slot_locked().
+     SlotSet slots;
+--- a/src/record_store.h
++++ b/src/record_store.h
+@@ -221,6 +221,9 @@
+     ///         write, or no provider); false when any write or the commit was rejected.
+     bool persist_records();
+ 
++    /// Clears and persists every trust slot; caller must have stopped all protocol threads.
++    bool clear_records();
++
+     /// @brief Whether any write is owed to the next persist_records(). The caller uses it to
+     /// stage that flush for a store that came up owing one (a duplicate slot cleared at load).
+     /// @return true when a slot or the record order needs writing.

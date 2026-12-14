@@ -1,0 +1,5794 @@
+diff --git a/internal/ui/model.go b/internal/ui/model.go
+index 173866d..a33a7ac 100644
+--- a/internal/ui/model.go
++++ b/internal/ui/model.go
+@@ -338,11 +338,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+ 				m.volume = 100
+ 			}
+ 			if m.volumeCtrl != nil {
+-				select {
+-				case m.volumeCtrl.Changes <- VolumeChangeMsg{Volume: m.volume, Muted: m.muted}:
+-				default:
+-					// Channel full, skip
+-				}
++				m.volumeCtrl.Publish(VolumeChangeMsg{Volume: m.volume, Muted: m.muted})
+ 			}
+ 		}
+ 	case "down":
+@@ -352,22 +348,14 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+ 				m.volume = 0
+ 			}
+ 			if m.volumeCtrl != nil {
+-				select {
+-				case m.volumeCtrl.Changes <- VolumeChangeMsg{Volume: m.volume, Muted: m.muted}:
+-				default:
+-					// Channel full, skip
+-				}
++				m.volumeCtrl.Publish(VolumeChangeMsg{Volume: m.volume, Muted: m.muted})
+ 			}
+ 		}
+ 	case "m":
+ 		m.muted = !m.muted
+ 		// Send volume change to player via channel
+ 		if m.volumeCtrl != nil {
+-			select {
+-			case m.volumeCtrl.Changes <- VolumeChangeMsg{Volume: m.volume, Muted: m.muted}:
+-			default:
+-				// Channel full, skip
+-			}
++			m.volumeCtrl.Publish(VolumeChangeMsg{Volume: m.volume, Muted: m.muted})
+ 		}
+ 	case " ":
+ 		if m.transportCtrl != nil {
+@@ -433,10 +421,11 @@ func (m *Model) applyStatus(msg StatusMsg) {
+ 	if msg.ArtworkPath != "" {
+ 		m.artworkPath = msg.ArtworkPath
+ 	}
+-	// Volume is always applied when explicitly sent (can be 0 for silent)
+-	// We rely on caller not sending Volume=0 in messages unless it's intentional
+-	if msg.Volume != 0 {
+-		m.volume = msg.Volume
++	if msg.Volume != nil {
++		m.volume = *msg.Volume
++	}
++	if msg.Muted != nil {
++		m.muted = *msg.Muted
+ 	}
+ 	// Always apply stats - they can legitimately be zero
+ 	m.received = msg.Received
+@@ -460,7 +449,8 @@ type StatusMsg struct {
+ 	Artist        string
+ 	Album         string
+ 	ArtworkPath   string
+-	Volume        int
++	Volume        *int
++	Muted         *bool
+ 	Received      int64
+ 	Played        int64
+ 	Dropped       int64
+diff --git a/internal/ui/model_test.go b/internal/ui/model_test.go
+index 02f4e36..b64e011 100644
+--- a/internal/ui/model_test.go
++++ b/internal/ui/model_test.go
+@@ -17,8 +17,8 @@ func TestNewModel(t *testing.T) {
+ 		t.Error("expected connected to be false initially")
+ 	}
+ 
+-	if model.volume != 100 {
+-		t.Errorf("expected default volume 100, got %d", model.volume)
++	if model.volume != 0 {
++		t.Errorf("expected fail-safe default volume 0, got %d", model.volume)
+ 	}
+ 
+ 	if model.muted {
+@@ -34,6 +34,27 @@ func TestNewModel(t *testing.T) {
+ 	}
+ }
+ 
++func TestVolumeControlCoalescesQueuedChangesToLatestState(t *testing.T) {
++	control := NewVolumeControl()
++	for _, change := range []VolumeChangeMsg{
++		{Volume: 80, Muted: false},
++		{Volume: 60, Muted: false},
++		{Volume: 20, Muted: true},
++	} {
++		control.Publish(change)
++	}
++
++	got := <-control.Changes
++	if got.Volume != 20 || !got.Muted {
++		t.Fatalf("queued state = (%d, %v), want latest (20, true)", got.Volume, got.Muted)
++	}
++	select {
++	case extra := <-control.Changes:
++		t.Fatalf("stale queued state remained: %+v", extra)
++	default:
++	}
++}
++
+ func TestStatusMsgConnected(t *testing.T) {
+ 	model := NewModel(Config{})
+ 
+@@ -159,8 +180,9 @@ func TestStatusMsgArtworkPath(t *testing.T) {
+ func TestStatusMsgVolume(t *testing.T) {
+ 	model := NewModel(Config{})
+ 
++	volume := 75
+ 	msg := StatusMsg{
+-		Volume: 75,
++		Volume: &volume,
+ 	}
+ 
+ 	model.applyStatus(msg)
+@@ -246,26 +268,23 @@ func TestMultipleStatusUpdates(t *testing.T) {
+ func TestStatusMsgZeroValues(t *testing.T) {
+ 	model := NewModel(Config{})
+ 
+-	// Set some non-zero values first
++	volume := 75
+ 	model.applyStatus(StatusMsg{
+-		Volume:   75,
++		Volume:   &volume,
+ 		Received: 100,
+ 	})
+ 
+-	// Apply zero values - Volume should not update (0 is ignored), but stats should
++	zero := 0
+ 	model.applyStatus(StatusMsg{
+-		Volume:   0,
++		Volume:   &zero,
+ 		Received: 0,
+ 	})
+ 
+-	// Volume should NOT be updated to 0 (0 is special case)
+-	if model.volume == 0 {
+-		t.Error("volume should not be updated to 0")
++	if model.volume != 0 {
++		t.Errorf("explicit zero volume was not applied: %d", model.volume)
+ 	}
+-
+-	// Stats should be updated (0 is valid)
+ 	if model.received != 0 {
+-		t.Error("received stats should be updated to 0")
++		t.Errorf("expected received to update to 0, got %d", model.received)
+ 	}
+ }
+ 
+diff --git a/internal/ui/tui.go b/internal/ui/tui.go
+index f46cb99..a847b6a 100644
+--- a/internal/ui/tui.go
++++ b/internal/ui/tui.go
+@@ -13,11 +13,23 @@ type VolumeControl struct {
+ 
+ func NewVolumeControl() *VolumeControl {
+ 	return &VolumeControl{
+-		Changes: make(chan VolumeChangeMsg, 10),
++		Changes: make(chan VolumeChangeMsg, 1),
+ 		Quit:    make(chan QuitMsg, 1),
+ 	}
+ }
+ 
++// Publish coalesces pending changes so delayed startup applies the user's
++// latest requested state rather than an arbitrary earlier keypress.
++func (v *VolumeControl) Publish(change VolumeChangeMsg) {
++	for {
++		select {
++		case v.Changes <- change:
++			return
++		case <-v.Changes:
++		}
++	}
++}
++
+ type TransportMsg struct {
+ 	Command string // "play", "pause", "toggle", "next", "previous", "reconnect"
+ }
+@@ -39,6 +51,8 @@ func NewTransportControl() *TransportControl {
+ type Config struct {
+ 	VolumeCtrl    *VolumeControl
+ 	TransportCtrl *TransportControl
++	InitialVolume int
++	InitialMuted  bool
+ 	// ConfigPath is where WriteStringKey persists settings like audio_device.
+ 	// Empty disables the Save action in modals that would write to disk.
+ 	ConfigPath string
+@@ -49,7 +63,8 @@ type Config struct {
+ 
+ func NewModel(cfg Config) Model {
+ 	return Model{
+-		volume:        100,
++		volume:        cfg.InitialVolume,
++		muted:         cfg.InitialMuted,
+ 		state:         "idle",
+ 		playbackState: "idle",
+ 		volumeCtrl:    cfg.VolumeCtrl,
+diff --git a/main.go b/main.go
+index 9bb2d98..c931ec9 100644
+--- a/main.go
++++ b/main.go
+@@ -133,6 +133,8 @@ func main() {
+ 		tuiProg, err = ui.Run(ui.Config{
+ 			VolumeCtrl:    volumeCtrl,
+ 			TransportCtrl: transportCtrl,
++			InitialVolume: 0,
++			InitialMuted:  false,
+ 			ConfigPath:    uiConfigPath,
+ 			AudioDevice:   *audioDevice,
+ 		})
+@@ -196,7 +198,8 @@ func main() {
+ 	config := sendspin.PlayerConfig{
+ 		ServerAddr:     serverAddress,
+ 		PlayerName:     playerName,
+-		Volume:         100,
++		Volume:         0,
++		Muted:          false,
+ 		BufferMs:       *bufferMs,
+ 		StaticDelayMs:  *staticDelayMs,
+ 		PreferredCodec: *preferredCodec,
+@@ -211,12 +214,16 @@ func main() {
+ 			SoftwareVersion: version.Version,
+ 		},
+ 		OnStateChange: func(state sendspin.PlayerState) {
++			volume := state.Volume
++			muted := state.Muted
+ 			updateTUI(ui.StatusMsg{
+ 				Codec:         state.Codec,
+ 				SampleRate:    state.SampleRate,
+ 				Channels:      state.Channels,
+ 				BitDepth:      state.BitDepth,
+ 				PlaybackState: state.State,
++				Volume:        &volume,
++				Muted:         &muted,
+ 			})
+ 			connected := state.Connected
+ 			serverLabel := serverAddress
+@@ -306,8 +313,9 @@ func handleVolumeControl(player *sendspin.Player, volumeCtrl *ui.VolumeControl)
+ 		select {
+ 		case vol := <-volumeCtrl.Changes:
+ 			log.Printf("Volume change: %d%%, muted=%v", vol.Volume, vol.Muted)
+-			player.SetVolume(vol.Volume)
+-			player.Mute(vol.Muted)
++			if err := player.SetVolumeState(vol.Volume, vol.Muted); err != nil {
++				log.Printf("Volume state change rejected: %v", err)
++			}
+ 		case <-volumeCtrl.Quit:
+ 			return
+ 		}
+diff --git a/pkg/audio/output/malgo.go b/pkg/audio/output/malgo.go
+index 1a5dd5b..5b53c44 100644
+--- a/pkg/audio/output/malgo.go
++++ b/pkg/audio/output/malgo.go
+@@ -3,14 +3,19 @@
+ package output
+ 
+ import (
++	"bytes"
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"log"
+ 	"runtime"
+ 	"sort"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
++	"unicode"
++	"unicode/utf8"
+ 	"unsafe"
+ 
+ 	"github.com/Sendspin/sendspin-go/pkg/audio"
+@@ -21,9 +26,35 @@ import (
+ // Returned by ListPlaybackDevices and used to select a specific device when
+ // constructing a Malgo output.
+ type PlaybackDevice struct {
+-	Name      string
+-	IsDefault bool
+-	ID        malgo.DeviceID
++	Name       string
++	Identifier string
++	IsDefault  bool
++	ID         malgo.DeviceID
++}
++
++func playbackDeviceIdentifier(id malgo.DeviceID, name, goos string) string {
++	if goos == "linux" {
++		end := bytes.IndexByte(id[:], 0)
++		if end < 0 {
++			end = len(id)
++		}
++		if end > 0 {
++			identifier := string(id[:end])
++			if utf8.ValidString(identifier) && strings.IndexFunc(identifier, unicode.IsControl) < 0 {
++				return identifier
++			}
++		}
++	}
++	return name
++}
++
++func playbackDeviceFromValues(id malgo.DeviceID, name string, isDefault bool, goos string) PlaybackDevice {
++	return PlaybackDevice{
++		Name:       name,
++		Identifier: playbackDeviceIdentifier(id, name, goos),
++		IsDefault:  isDefault,
++		ID:         id,
++	}
+ }
+ 
+ type Malgo struct {
+@@ -35,15 +66,77 @@ type Malgo struct {
+ 	sampleRate int
+ 	channels   int
+ 	bitDepth   int
+-	volume     int
+-	muted      bool
+-	ready      bool
++	// volumeState packs gain and mute into one atomic word so a buffer can
++	// never observe a torn old-volume/new-mute combination.
++	volumeState atomic.Uint32
++	ready       bool
+ 
+ 	// Ring buffer for callback-based playback
+ 	ringBuffer *RingBuffer
+ 	mu         sync.Mutex
+ }
+ 
++type playbackDeviceInitializer func(malgo.DeviceConfig) (*malgo.Device, error)
++
++const malgoMutedBit uint32 = 1 << 31
++
++func packMalgoVolumeState(volume int, muted bool) uint32 {
++	state := uint32(volume)
++	if muted {
++		state |= malgoMutedBit
++	}
++	return state
++}
++
++func unpackMalgoVolumeState(state uint32) (int, bool) {
++	return int(state &^ malgoMutedBit), state&malgoMutedBit != 0
++}
++
++func logMiniaudioBackend(message string) {
++	message = strings.TrimSpace(message)
++	if message != "" {
++		log.Printf("miniaudio: %s", message)
++	}
++}
++
++// initPlaybackDevice preserves the 20 ms Raspberry Pi callback-stall
++// workaround on the first attempt. An explicitly selected ALSA plugin PCM may
++// reject fixed-period negotiation with EOPNOTSUPP/ENOTTY, which miniaudio
++// reports as ErrInvalidOperation. Only for that exact result, retry once with
++// period 0 so ALSA can choose a period compatible with the virtual graph.
++func initPlaybackDevice(config malgo.DeviceConfig, allowDefaultPeriodFallback bool, initialize playbackDeviceInitializer) (*malgo.Device, uint32, error) {
++	requestedPeriod := config.PeriodSizeInMilliseconds
++	device, err := initialize(config)
++	if err == nil {
++		return device, requestedPeriod, nil
++	}
++	if !allowDefaultPeriodFallback || requestedPeriod == 0 || !errors.Is(err, malgo.ErrInvalidOperation) {
++		return nil, requestedPeriod, err
++	}
++
++	config.PeriodSizeInMilliseconds = 0
++	device, fallbackErr := initialize(config)
++	if fallbackErr != nil {
++		return nil, 0, fmt.Errorf("fixed %dms period failed (%v); ALSA-selected period retry failed: %w", requestedPeriod, err, fallbackErr)
++	}
++	return device, 0, nil
++}
++
++// startPlaybackDevice publishes every field read by miniaudio's data callback
++// before Start can invoke that callback on another thread.
++func (m *Malgo) startPlaybackDevice(sampleRate, channels, bitDepth int, start func() error) error {
++	m.sampleRate = sampleRate
++	m.channels = channels
++	m.bitDepth = bitDepth
++	if err := start(); err != nil {
++		m.sampleRate = 0
++		m.channels = 0
++		m.bitDepth = 0
++		return err
++	}
++	return nil
++}
++
+ // RingBuffer provides thread-safe circular buffer for audio samples
+ type RingBuffer struct {
+ 	buffer   []int32
+@@ -118,13 +211,15 @@ func (rb *RingBuffer) Free() int {
+ func NewMalgo(deviceName string) Output {
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 
+-	return &Malgo{
++	m := &Malgo{
+ 		ctx:        ctx,
+ 		cancel:     cancel,
+ 		deviceName: deviceName,
+-		volume:     100,
+-		muted:      false,
+ 	}
++	// A newly started device must be silent until Player installs its restored
++	// durable state. One packed store also gives readers an indivisible pair.
++	m.volumeState.Store(packMalgoVolumeState(0, true))
++	return m
+ }
+ 
+ // ListPlaybackDevices enumerates every playback device miniaudio can see.
+@@ -147,11 +242,7 @@ func ListPlaybackDevices() ([]PlaybackDevice, error) {
+ 
+ 	out := make([]PlaybackDevice, 0, len(infos))
+ 	for _, info := range infos {
+-		out = append(out, PlaybackDevice{
+-			Name:      info.Name(),
+-			IsDefault: info.IsDefault != 0,
+-			ID:        info.ID,
+-		})
++		out = append(out, playbackDeviceFromValues(info.ID, info.Name(), info.IsDefault != 0, runtime.GOOS))
+ 	}
+ 	return out, nil
+ }
+@@ -185,6 +276,11 @@ func matchDevice(devices []PlaybackDevice, requested string) (*PlaybackDevice, e
+ 		}
+ 		return &devices[0], nil
+ 	}
++	for i := range devices {
++		if devices[i].Identifier != "" && devices[i].Identifier == requested {
++			return &devices[i], nil
++		}
++	}
+ 	for i := range devices {
+ 		if devices[i].Name == requested {
+ 			return &devices[i], nil
+@@ -233,7 +329,7 @@ func (m *Malgo) Open(sampleRate, channels, bitDepth int) error {
+ 	}
+ 
+ 	if m.malgoCtx == nil {
+-		ctx, err := malgo.InitContext(nil, malgo.ContextConfig{}, nil)
++		ctx, err := malgo.InitContext(nil, malgo.ContextConfig{}, logMiniaudioBackend)
+ 		if err != nil {
+ 			return fmt.Errorf("failed to initialize malgo context: %w", err)
+ 		}
+@@ -284,11 +380,7 @@ func (m *Malgo) Open(sampleRate, channels, bitDepth int) error {
+ 	}
+ 	catalog := make([]PlaybackDevice, 0, len(infos))
+ 	for _, info := range infos {
+-		catalog = append(catalog, PlaybackDevice{
+-			Name:      info.Name(),
+-			IsDefault: info.IsDefault != 0,
+-			ID:        info.ID,
+-		})
++		catalog = append(catalog, playbackDeviceFromValues(info.ID, info.Name(), info.IsDefault != 0, runtime.GOOS))
+ 	}
+ 	chosen, err := matchDevice(catalog, m.deviceName)
+ 	if err != nil {
+@@ -326,24 +418,26 @@ func (m *Malgo) Open(sampleRate, channels, bitDepth int) error {
+ 		Data: onSamples,
+ 	}
+ 
+-	device, err := malgo.InitDevice(m.malgoCtx.Context, deviceConfig, deviceCallbacks)
++	device, usedPeriod, err := initPlaybackDevice(deviceConfig, m.deviceName != "", func(config malgo.DeviceConfig) (*malgo.Device, error) {
++		return malgo.InitDevice(m.malgoCtx.Context, config, deviceCallbacks)
++	})
+ 	if err != nil {
+ 		return fmt.Errorf("failed to initialize playback device: %w", err)
+ 	}
++	if usedPeriod != deviceConfig.PeriodSizeInMilliseconds {
++		log.Printf("Playback device %s rejected fixed period=%dms; initialized with ALSA-selected period", chosenLabel, deviceConfig.PeriodSizeInMilliseconds)
++	}
+ 
+-	if err := device.Start(); err != nil {
++	if err := m.startPlaybackDevice(sampleRate, channels, bitDepth, device.Start); err != nil {
+ 		device.Uninit()
+ 		return fmt.Errorf("failed to start device: %w", err)
+ 	}
+ 
+ 	m.device = device
+-	m.sampleRate = sampleRate
+-	m.channels = channels
+-	m.bitDepth = bitDepth
+ 	m.ready = true
+ 
+ 	log.Printf("Audio output initialized: device=%s %dHz/%dch/%d-bit period=%dms (malgo/%s)",
+-		chosenLabel, sampleRate, channels, bitDepth, deviceConfig.PeriodSizeInMilliseconds, formatName(format))
++		chosenLabel, sampleRate, channels, bitDepth, usedPeriod, formatName(format))
+ 
+ 	return nil
+ }
+@@ -365,7 +459,8 @@ func (m *Malgo) Write(samples []int32) error {
+ 		maxStallTime  = 50 * time.Millisecond
+ 	)
+ 
+-	volumedSamples := applyVolume(samples, m.volume, m.muted)
++	volume, muted := m.loadVolumeState()
++	volumedSamples := applyVolume(samples, volume, muted)
+ 
+ 	written := 0
+ 	lastProgress := time.Now()
+@@ -479,21 +574,52 @@ func (m *Malgo) SetVolume(volume int) {
+ 	if volume > 100 {
+ 		volume = 100
+ 	}
+-	m.volume = volume
++	for {
++		old := m.volumeState.Load()
++		_, muted := unpackMalgoVolumeState(old)
++		if m.volumeState.CompareAndSwap(old, packMalgoVolumeState(volume, muted)) {
++			break
++		}
++	}
+ 	log.Printf("Volume set to %d", volume)
+ }
+ 
+ func (m *Malgo) SetMuted(muted bool) {
+-	m.muted = muted
++	for {
++		old := m.volumeState.Load()
++		volume, _ := unpackMalgoVolumeState(old)
++		if m.volumeState.CompareAndSwap(old, packMalgoVolumeState(volume, muted)) {
++			break
++		}
++	}
+ 	log.Printf("Muted: %v", muted)
+ }
+ 
++// SetVolumeState publishes gain and mute together for callers that already
++// hold a complete actuator state.
++func (m *Malgo) SetVolumeState(volume int, muted bool) {
++	if volume < 0 {
++		volume = 0
++	}
++	if volume > 100 {
++		volume = 100
++	}
++	m.volumeState.Store(packMalgoVolumeState(volume, muted))
++	log.Printf("Volume state set to %d, muted=%v", volume, muted)
++}
++
++func (m *Malgo) loadVolumeState() (int, bool) {
++	return unpackMalgoVolumeState(m.volumeState.Load())
++}
++
+ func (m *Malgo) GetVolume() int {
+-	return m.volume
++	volume, _ := m.loadVolumeState()
++	return volume
+ }
+ 
+ func (m *Malgo) IsMuted() bool {
+-	return m.muted
++	_, muted := m.loadVolumeState()
++	return muted
+ }
+ 
+ func formatName(format malgo.FormatType) string {
+diff --git a/pkg/audio/output/malgo_test.go b/pkg/audio/output/malgo_test.go
+index b283990..bda2fcf 100644
+--- a/pkg/audio/output/malgo_test.go
++++ b/pkg/audio/output/malgo_test.go
+@@ -2,6 +2,8 @@
+ package output
+ 
+ import (
++	"bytes"
++	"log"
+ 	"strings"
+ 	"testing"
+ 
+@@ -18,6 +20,70 @@ func newDevice(name string, isDefault bool, marker byte) PlaybackDevice {
+ 	return PlaybackDevice{Name: name, IsDefault: isDefault, ID: id}
+ }
+ 
++func deviceIDWithText(value string) malgo.DeviceID {
++	var id malgo.DeviceID
++	copy(id[:], value)
++	return id
++}
++
++func TestPlaybackDeviceIdentifierUsesRawALSAID(t *testing.T) {
++	id := deviceIDWithText("equal")
++
++	got := playbackDeviceIdentifier(id, "ALSA Equalizer", "linux")
++
++	if got != "equal" {
++		t.Fatalf("identifier = %q, want raw ALSA PCM identifier %q", got, "equal")
++	}
++}
++
++func TestPlaybackDeviceIdentifierRejectsUnsafeOrNonLinuxIDs(t *testing.T) {
++	invalidUTF8 := malgo.DeviceID{}
++	invalidUTF8[0] = 0xff
++	tests := []struct {
++		name string
++		id   malgo.DeviceID
++		goos string
++	}{
++		{name: "control character", id: deviceIDWithText("equal\ninjected"), goos: "linux"},
++		{name: "invalid UTF-8", id: invalidUTF8, goos: "linux"},
++		{name: "non-Linux binary union", id: deviceIDWithText("equal"), goos: "windows"},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			got := playbackDeviceIdentifier(test.id, "Friendly device", test.goos)
++			if got != "Friendly device" {
++				t.Fatalf("identifier = %q, want safe friendly-name fallback", got)
++			}
++		})
++	}
++}
++
++func TestPlaybackDeviceFromValuesCarriesMachineIdentifier(t *testing.T) {
++	id := deviceIDWithText("equal")
++
++	got := playbackDeviceFromValues(id, "ALSA Equalizer", true, "linux")
++
++	if got.Identifier != "equal" || got.Name != "ALSA Equalizer" || !got.IsDefault || got.ID != id {
++		t.Fatalf("playback device = %+v, want identifier/name/default/opaque ID preserved", got)
++	}
++}
++
++func TestMatchDevice_ExactIdentifierMatch(t *testing.T) {
++	devices := []PlaybackDevice{
++		{Name: "ALSA Equalizer", Identifier: "equal", ID: deviceIDWithText("equal")},
++		{Name: "IQaudio DAC", Identifier: "hw:CARD=IQaudIODAC", ID: deviceIDWithText("hw:CARD=IQaudIODAC")},
++	}
++
++	got, err := matchDevice(devices, "equal")
++
++	if err != nil {
++		t.Fatalf("matchDevice returned error: %v", err)
++	}
++	if got == nil || got.Name != "ALSA Equalizer" {
++		t.Fatalf("matched device = %+v, want ALSA Equalizer", got)
++	}
++}
++
+ func TestMatchDevice_EmptyRequest(t *testing.T) {
+ 	tests := []struct {
+ 		name       string
+@@ -230,3 +296,93 @@ func TestMatchDevice_NoMatchQuotesNames(t *testing.T) {
+ 		t.Errorf("name should appear quoted in error so embedded comma is unambiguous: %q", msg)
+ 	}
+ }
++
++func TestNewMalgoStartsFailSafeSilent(t *testing.T) {
++	m, ok := NewMalgo("").(*Malgo)
++	if !ok {
++		t.Fatal("NewMalgo did not return *Malgo")
++	}
++	defer m.Close()
++	if got := m.GetVolume(); got != 0 {
++		t.Fatalf("initial volume = %d, want fail-safe 0", got)
++	}
++	if !m.IsMuted() {
++		t.Fatal("new output starts unmuted; want muted until Player restores state")
++	}
++}
++
++func TestMalgoSetVolumeStatePublishesOnePairedSnapshot(t *testing.T) {
++	m, ok := NewMalgo("").(*Malgo)
++	if !ok {
++		t.Fatal("NewMalgo did not return *Malgo")
++	}
++	defer m.Close()
++
++	m.SetVolumeState(73, false)
++	volume, muted := m.loadVolumeState()
++	if volume != 73 || muted {
++		t.Fatalf("paired state = (%d, %v), want (73, false)", volume, muted)
++	}
++}
++
++func TestInitPlaybackDeviceRetriesExplicitDeviceWithALSADefaultPeriod(t *testing.T) {
++	config := malgo.DefaultDeviceConfig(malgo.Playback)
++	config.PeriodSizeInMilliseconds = 20
++
++	var attemptedPeriods []uint32
++	device, usedPeriod, err := initPlaybackDevice(config, true, func(attempt malgo.DeviceConfig) (*malgo.Device, error) {
++		attemptedPeriods = append(attemptedPeriods, attempt.PeriodSizeInMilliseconds)
++		if len(attemptedPeriods) == 1 {
++			return nil, malgo.ErrInvalidOperation
++		}
++		return nil, nil
++	})
++	if err != nil {
++		t.Fatalf("initPlaybackDevice: %v", err)
++	}
++	if device != nil {
++		t.Fatalf("test initializer returned nil device, got %#v", device)
++	}
++	if got, want := attemptedPeriods, []uint32{20, 0}; len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
++		t.Fatalf("attempted periods = %v, want %v", got, want)
++	}
++	if usedPeriod != 0 {
++		t.Fatalf("used period = %dms, want ALSA-selected 0ms", usedPeriod)
++	}
++}
++
++func TestMiniaudioBackendLogPreservesOperationAndTrimsNewline(t *testing.T) {
++	var output bytes.Buffer
++	previousWriter := log.Writer()
++	previousFlags := log.Flags()
++	log.SetOutput(&output)
++	log.SetFlags(0)
++	defer func() {
++		log.SetOutput(previousWriter)
++		log.SetFlags(previousFlags)
++	}()
++
++	logMiniaudioBackend("snd_pcm_hw_params_set_periods_near() failed: Operation not supported\n")
++	got := output.String()
++	if got != "miniaudio: snd_pcm_hw_params_set_periods_near() failed: Operation not supported\n" {
++		t.Fatalf("backend log = %q", got)
++	}
++}
++
++func TestStartPlaybackDevicePublishesFormatBeforeCallbackCanRun(t *testing.T) {
++	m := &Malgo{}
++	startCalled := false
++	err := m.startPlaybackDevice(44100, 2, 16, func() error {
++		startCalled = true
++		if m.sampleRate != 44100 || m.channels != 2 || m.bitDepth != 16 {
++			t.Fatalf("callback-visible format during Start = %dHz/%dch/%dbit", m.sampleRate, m.channels, m.bitDepth)
++		}
++		return nil
++	})
++	if err != nil {
++		t.Fatalf("startPlaybackDevice: %v", err)
++	}
++	if !startCalled {
++		t.Fatal("start function was not called")
++	}
++}
+diff --git a/pkg/audio/output/output.go b/pkg/audio/output/output.go
+index 98c24b0..78d5472 100644
+--- a/pkg/audio/output/output.go
++++ b/pkg/audio/output/output.go
+@@ -7,6 +7,15 @@ type Output interface {
+ 	Open(sampleRate, channels, bitDepth int) error
+ 	Write(samples []int32) error
+ 	Close() error
++	// SetVolume and SetMuted may be called while Player serializes gain state.
++	// Implementations must not synchronously re-enter their caller from either
++	// setter.
+ 	SetVolume(volume int)
+ 	SetMuted(muted bool)
+ }
++
++// VolumeStateSetter is implemented by outputs that can publish gain and mute
++// as one indivisible state. Player prefers this over the two legacy setters.
++type VolumeStateSetter interface {
++	SetVolumeState(volume int, muted bool)
++}
+diff --git a/pkg/audio/output/query.go b/pkg/audio/output/query.go
+index 82079bf..148acc8 100644
+--- a/pkg/audio/output/query.go
++++ b/pkg/audio/output/query.go
+@@ -4,6 +4,7 @@ package output
+ 
+ import (
+ 	"fmt"
++	"runtime"
+ 
+ 	"github.com/gen2brain/malgo"
+ )
+@@ -40,11 +41,7 @@ func QueryDeviceCapabilities(deviceName string) (maxSampleRate, maxBitDepth int,
+ 
+ 	catalog := make([]PlaybackDevice, 0, len(infos))
+ 	for _, info := range infos {
+-		catalog = append(catalog, PlaybackDevice{
+-			Name:      info.Name(),
+-			IsDefault: info.IsDefault != 0,
+-			ID:        info.ID,
+-		})
++		catalog = append(catalog, playbackDeviceFromValues(info.ID, info.Name(), info.IsDefault != 0, runtime.GOOS))
+ 	}
+ 
+ 	chosen, err := matchDevice(catalog, deviceName)
+diff --git a/pkg/protocol/client.go b/pkg/protocol/client.go
+index 363781d..c851c66 100644
+--- a/pkg/protocol/client.go
++++ b/pkg/protocol/client.go
+@@ -12,6 +12,8 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"github.com/Sendspin/sendspin-go/pkg/protocol/secure"
++	"github.com/Sendspin/sendspin-go/pkg/protocol/session"
+ 	"github.com/gorilla/websocket"
+ )
+ 
+@@ -32,6 +34,11 @@ const (
+ 
+ 	// ArtworkChannelCount is the maximum number of artwork channels the spec allocates binary IDs for.
+ 	ArtworkChannelCount = 4
++
++	// maxPendingControlCommands bounds the lossless FIFO between the WebSocket
++	// reader and the application consumer. Hitting the bound closes the
++	// connection explicitly rather than silently dropping safety state.
++	maxPendingControlCommands = 256
+ )
+ 
+ // Heartbeat parameters. Vars (not consts) so tests can override with shorter
+@@ -42,6 +49,9 @@ const (
+ //	writeWait:  bound on each WriteControl call so a slow socket doesn't
+ //	            block the ping goroutine forever.
+ //
++// A control-write failure closes the client directly, so socket loss remains
++// observable even if another delivery path is backpressured.
++//
+ // Invariant: pingPeriod < pongWait. Otherwise the deadline can expire
+ // before our next ping has a chance to elicit a pong.
+ var (
+@@ -51,6 +61,10 @@ var (
+ )
+ 
+ type Config struct {
++	Security            *SecureConfig
++	StaticDelayMs       int
++	RequiredLeadTimeMs  int
++	MinBufferMs         int
+ 	ServerAddr          string
+ 	ClientID            string
+ 	Name                string
+@@ -60,6 +74,12 @@ type Config struct {
+ 	ArtworkV1Support    *ArtworkV1Support
+ 	VisualizerV1Support *VisualizerV1Support
+ 
++	InitialPlayerState *PlayerState
++	// InitialPlayerStateProvider is evaluated immediately before the first
++	// client/state write. It takes precedence over InitialPlayerState and avoids
++	// snapshots going stale while a connection is being established.
++	InitialPlayerStateProvider func() PlayerState
++
+ 	// SupportedRoles overrides the auto-built role list in the client/hello
+ 	// message. When nil or empty, handshake() builds the list from the V1
+ 	// support fields above (player@v1 + metadata@v1 always, plus artwork@v1
+@@ -72,9 +92,16 @@ type Config struct {
+ }
+ 
+ type Client struct {
+-	config Config
+-	conn   *websocket.Conn
+-	mu     sync.RWMutex
++	secureConn       *secure.Conn
++	secureSession    *session.ClientSession
++	secureCategory   session.PSKCategory
++	secureState      *securityState
++	secureStore      securityStore
++	secureMatchedPSK string
++	config           Config
++	conn             *websocket.Conn
++	mu               sync.RWMutex
++	writeMu          sync.Mutex
+ 
+ 	AudioChunks   chan AudioChunk
+ 	ArtworkChunks chan ArtworkChunk
+@@ -98,6 +125,11 @@ type Client struct {
+ 	connected bool
+ 	ctx       context.Context
+ 	cancel    context.CancelFunc
++
++	controlMu           sync.Mutex
++	controlQueue        []PlayerCommand
++	controlWake         chan struct{}
++	controlDispatchOnce sync.Once
+ }
+ 
+ type AudioChunk struct {
+@@ -146,6 +178,7 @@ func newClient(config Config) *Client {
+ 		StreamEnd:     make(chan StreamEnd, 1),
+ 		ServerState:   make(chan ServerStateMessage, 10),
+ 		GroupUpdate:   make(chan GroupUpdate, 10),
++		controlWake:   make(chan struct{}, 1),
+ 		ctx:           ctx,
+ 		cancel:        cancel,
+ 	}
+@@ -184,9 +217,15 @@ func (c *Client) Start() error {
+ 
+ 	conn.SetReadLimit(1 << 20) // 1MB
+ 
+-	if err := c.handshake(); err != nil {
++	var handshakeErr error
++	if c.config.Security != nil {
++		handshakeErr = c.secureHandshake()
++	} else {
++		handshakeErr = c.handshake()
++	}
++	if handshakeErr != nil {
+ 		c.Close()
+-		return fmt.Errorf("handshake failed: %w", err)
++		return fmt.Errorf("handshake failed: %w", handshakeErr)
+ 	}
+ 
+ 	// Snapshot the heartbeat vars on Start's goroutine so the values we
+@@ -218,11 +257,10 @@ func (c *Client) Start() error {
+ }
+ 
+ // pingLoop sends a periodic WebSocket control ping. The server's pong
+-// reply arrives via the PongHandler installed in Start, which resets
+-// the read deadline. Exits on context cancel or write failure; on
+-// write failure we just return — readMessages's defer is responsible
+-// for the Close, so calling it from here would race that path.
+-//
++// reply arrives via the PongHandler installed in Start, which resets the
++// read deadline. Exits on context cancellation; a control-write failure closes
++// the client immediately so backpressure in the read path cannot hide it.
++
+ // The period and write deadline are passed as args (rather than read
+ // from the package vars) so the read happens-before the goroutine
+ // launch; tests that mutate the package vars between cases stay clean
+@@ -233,18 +271,18 @@ func (c *Client) pingLoop(period, writeDeadline time.Duration) {
+ 	for {
+ 		select {
+ 		case <-ticker.C:
+-			c.mu.Lock()
++			c.mu.RLock()
+ 			conn := c.conn
+-			if conn == nil {
+-				c.mu.Unlock()
++			connected := c.connected
++			c.mu.RUnlock()
++			if conn == nil || !connected {
+ 				return
+ 			}
+ 			err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeDeadline))
+-			c.mu.Unlock()
+ 			if err != nil {
+-				// Write failure on a control frame means the connection
+-				// is going down. Don't bother retrying — readMessages
+-				// will hit the read deadline and tear down.
++				// This writer is independent of the WebSocket read path, so a
++				// failed ping can tear down even if command delivery is stalled.
++				c.Close()
+ 				return
+ 			}
+ 		case <-c.ctx.Done():
+@@ -318,14 +356,24 @@ func (c *Client) handshake() error {
+ 
+ 	log.Printf("Handshake complete with server")
+ 
+-	// Send initial state per spec (client/state with nested player object)
+-	state := ClientStateMessage{
+-		Player: &PlayerState{
+-			State:  "synchronized",
+-			Volume: 100,
+-			Muted:  false,
+-		},
++	// Send initial state per spec. The zero-value fallback is deliberately
++	// silent; a direct protocol client that did not supply state must never
++	// announce maximum gain. A provider is evaluated at the last possible
++	// moment so a long dial/hello exchange cannot stale the snapshot.
++	initialPlayerState := PlayerState{
++		State:  "synchronized",
++		Volume: 0,
++		Muted:  false,
+ 	}
++	if c.config.InitialPlayerStateProvider != nil {
++		initialPlayerState = c.config.InitialPlayerStateProvider()
++	} else if c.config.InitialPlayerState != nil {
++		initialPlayerState = *c.config.InitialPlayerState
++	}
++	if initialPlayerState.State == "" {
++		initialPlayerState.State = "synchronized"
++	}
++	state := ClientStateMessage{Player: &initialPlayerState}
+ 
+ 	stateMsg := Message{
+ 		Type:    "client/state",
+@@ -405,18 +453,97 @@ func (c *Client) buildSupportedRoles() []string {
+ }
+ 
+ func (c *Client) sendJSON(msg Message) error {
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
++	c.writeMu.Lock()
++	defer c.writeMu.Unlock()
+ 
+-	if !c.connected {
++	c.mu.RLock()
++	connected := c.connected
++	conn := c.conn
++	c.mu.RUnlock()
++	if !connected || conn == nil {
+ 		return fmt.Errorf("not connected")
+ 	}
+ 
+-	return c.conn.WriteJSON(msg)
++	if c.config.Security != nil {
++		if c.secureConn == nil || c.secureSession == nil {
++			return fmt.Errorf("secure session not established")
++		}
++		return c.sendSecureJSON(msg)
++	}
++	return conn.WriteJSON(msg)
++}
++
++func (c *Client) startControlDispatcher() {
++	c.controlDispatchOnce.Do(func() {
++		go c.dispatchControlMessages()
++	})
++}
++
++func (c *Client) enqueueControlCommand(command PlayerCommand) {
++	select {
++	case <-c.ctx.Done():
++		return
++	default:
++	}
++	c.startControlDispatcher()
++	c.controlMu.Lock()
++	select {
++	case <-c.ctx.Done():
++		c.controlMu.Unlock()
++		return
++	default:
++	}
++	if len(c.controlQueue) >= maxPendingControlCommands {
++		c.controlMu.Unlock()
++		log.Printf(
++			"Control command queue exceeded %d entries; closing connection without dropping silently",
++			maxPendingControlCommands,
++		)
++		c.Close()
++		return
++	}
++	c.controlQueue = append(c.controlQueue, command)
++	select {
++	case c.controlWake <- struct{}{}:
++	default:
++	}
++	c.controlMu.Unlock()
++}
++
++func (c *Client) dispatchControlMessages() {
++	for {
++		c.controlMu.Lock()
++		if len(c.controlQueue) == 0 {
++			c.controlMu.Unlock()
++			select {
++			case <-c.controlWake:
++				continue
++			case <-c.ctx.Done():
++				return
++			}
++		}
++		command := c.controlQueue[0]
++		c.controlQueue[0] = PlayerCommand{}
++		c.controlQueue = c.controlQueue[1:]
++		if len(c.controlQueue) == 0 {
++			c.controlQueue = nil
++		}
++		c.controlMu.Unlock()
++
++		select {
++		case c.ControlMsgs <- command:
++		case <-c.ctx.Done():
++			return
++		}
++	}
+ }
+ 
+ func (c *Client) readMessages() {
+ 	defer c.Close()
++	if c.secureConn != nil {
++		c.readSecureMessages()
++		return
++	}
+ 
+ 	for {
+ 		select {
+@@ -493,12 +620,9 @@ func (c *Client) handleJSONMessage(data []byte) {
+ 			return
+ 		}
+ 		if cmdMsg.Player != nil {
+-			select {
+-			case c.ControlMsgs <- *cmdMsg.Player:
+-			case <-c.ctx.Done():
+-			default:
+-				log.Printf("ControlMsgs channel full, dropping command")
+-			}
++			// Keep the WebSocket reader independent from synchronous persistence
++			// callbacks so peer close remains observable under backpressure.
++			c.enqueueControlCommand(*cmdMsg.Player)
+ 		}
+ 
+ 	case "server/time":
+@@ -612,6 +736,27 @@ func (c *Client) SendGoodbye(reason string) error {
+ 	return c.sendJSON(msg)
+ }
+ 
++// CloseWithGoodbye gives the advisory goodbye a strict best-effort window,
++// then closes the socket regardless of a stalled writer.
++func (c *Client) CloseWithGoodbye(reason string, timeout time.Duration) {
++	if timeout <= 0 {
++		c.Close()
++		return
++	}
++	done := make(chan struct{})
++	go func() {
++		_ = c.SendGoodbye(reason)
++		close(done)
++	}()
++	timer := time.NewTimer(timeout)
++	defer timer.Stop()
++	select {
++	case <-done:
++	case <-timer.C:
++	}
++	c.Close()
++}
++
+ // SendRequestFormat sends a stream/request-format message asking the server to
+ // switch the player stream to a different codec/format. Zero-valued fields are
+ // omitted, asking the server to keep the current value. The server responds
+@@ -637,13 +782,17 @@ func (c *Client) SendTimeSync(t1 int64) error {
+ }
+ 
+ func (c *Client) Close() {
++	// Cancellation and socket close must not wait behind a stalled data writer.
++	c.cancel()
++
+ 	c.mu.Lock()
+-	defer c.mu.Unlock()
++	connected := c.connected
++	conn := c.conn
++	c.connected = false
++	c.mu.Unlock()
+ 
+-	if c.connected {
+-		c.connected = false
+-		c.cancel()
+-		c.conn.Close()
++	if connected && conn != nil {
++		_ = conn.Close()
+ 		log.Printf("Connection closed")
+ 	}
+ }
+diff --git a/pkg/protocol/client_test.go b/pkg/protocol/client_test.go
+index 7d228c3..606ac28 100644
+--- a/pkg/protocol/client_test.go
++++ b/pkg/protocol/client_test.go
+@@ -146,6 +146,184 @@ func TestHandleBinaryMessage_UnknownTypeLogged(t *testing.T) {
+ 	}
+ }
+ 
++func TestHandleJSONMessage_ControlCommandBurstUsesBackpressureWithoutDrops(t *testing.T) {
++	client := NewClient(Config{ServerAddr: "localhost:0", ClientID: "t", Name: "t"})
++	defer client.Close()
++	want := make([]PlayerCommand, 0, 25)
++	for volume := 1; volume <= 24; volume++ {
++		want = append(want, PlayerCommand{Command: "volume", Volume: volume})
++	}
++	want = append(want, PlayerCommand{Command: "mute", Mute: true})
++
++	received := make(chan PlayerCommand, len(want))
++	go func() {
++		// Let the producer fill the ten-slot buffer before consuming. A lossy
++		// non-blocking producer will discard the tail of this burst.
++		time.Sleep(25 * time.Millisecond)
++		for range want {
++			received <- <-client.ControlMsgs
++		}
++	}()
++
++	for _, command := range want {
++		data, err := json.Marshal(Message{
++			Type: "server/command",
++			Payload: ServerCommandMessage{
++				Player: &command,
++			},
++		})
++		if err != nil {
++			t.Fatalf("marshal command: %v", err)
++		}
++		client.handleJSONMessage(data)
++	}
++
++	got := make([]PlayerCommand, 0, len(want))
++	deadline := time.After(2 * time.Second)
++	for range want {
++		select {
++		case command := <-received:
++			got = append(got, command)
++		case <-deadline:
++			t.Fatalf("received %d/%d commands; tail was dropped", len(got), len(want))
++		}
++	}
++	if !reflect.DeepEqual(got, want) {
++		t.Fatalf("commands arrived out of order:\n got: %#v\nwant: %#v", got, want)
++	}
++}
++
++func TestClient_PeerCloseRemainsObservableWhenControlConsumerIsBlocked(t *testing.T) {
++	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
++	peerClosed := make(chan struct{})
++	handler := func(w http.ResponseWriter, r *http.Request) {
++		conn, err := upgrader.Upgrade(w, r, nil)
++		if err != nil {
++			t.Errorf("upgrade: %v", err)
++			return
++		}
++
++		if _, _, err := conn.ReadMessage(); err != nil {
++			t.Errorf("read client/hello: %v", err)
++			return
++		}
++		if err := conn.WriteJSON(Message{
++			Type:    "server/hello",
++			Payload: ServerHello{ServerID: "srv", Name: "srv", Version: 1},
++		}); err != nil {
++			t.Errorf("write server/hello: %v", err)
++			return
++		}
++		if _, _, err := conn.ReadMessage(); err != nil {
++			t.Errorf("read client/state: %v", err)
++			return
++		}
++
++		for volume := 1; volume <= 25; volume++ {
++			command := PlayerCommand{Command: "volume", Volume: volume}
++			if err := conn.WriteJSON(Message{
++				Type:    "server/command",
++				Payload: ServerCommandMessage{Player: &command},
++			}); err != nil {
++				t.Errorf("write command %d: %v", volume, err)
++				return
++			}
++		}
++		_ = conn.WriteControl(
++			websocket.CloseMessage,
++			websocket.FormatCloseMessage(websocket.CloseNormalClosure, "done"),
++			time.Now().Add(time.Second),
++		)
++		_ = conn.Close()
++		close(peerClosed)
++	}
++
++	server := httptest.NewServer(http.HandlerFunc(handler))
++	defer server.Close()
++	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
++	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	client := NewClientFromConn(Config{
++		ClientID:       "blocked-consumer",
++		Name:           "Blocked Consumer",
++		Version:        1,
++		SupportedRoles: []string{"player@v1"},
++	}, conn)
++	defer client.Close()
++	if err := client.Start(); err != nil {
++		t.Fatalf("Start: %v", err)
++	}
++
++	select {
++	case <-peerClosed:
++	case <-time.After(2 * time.Second):
++		t.Fatal("server did not close the peer connection")
++	}
++	select {
++	case <-client.Done():
++	case <-time.After(500 * time.Millisecond):
++		t.Fatal("peer close was hidden behind blocked control-command backpressure")
++	}
++}
++
++func TestClient_ControlQueueOverflowClosesInsteadOfDroppingSilently(t *testing.T) {
++	client := NewClient(Config{ServerAddr: "localhost:0", ClientID: "t", Name: "t"})
++	defer client.Close()
++	for volume := 0; volume < maxPendingControlCommands+100; volume++ {
++		command := PlayerCommand{Command: "volume", Volume: volume}
++		data, err := json.Marshal(Message{
++			Type:    "server/command",
++			Payload: ServerCommandMessage{Player: &command},
++		})
++		if err != nil {
++			t.Fatalf("marshal command: %v", err)
++		}
++		client.handleJSONMessage(data)
++	}
++
++	select {
++	case <-client.Done():
++	case <-time.After(500 * time.Millisecond):
++		t.Fatal("overflow neither delivered commands nor closed the connection")
++	}
++}
++
++func TestClient_CloseWithGoodbyeIsBoundedBehindStalledWriter(t *testing.T) {
++	client := NewClient(Config{ServerAddr: "localhost:0", ClientID: "t", Name: "t"})
++	client.mu.Lock()
++	client.connected = true
++	client.mu.Unlock()
++
++	// Simulate another JSON write that never releases the write serializer.
++	client.writeMu.Lock()
++	returned := make(chan struct{})
++	started := time.Now()
++	go func() {
++		client.CloseWithGoodbye("shutdown", 25*time.Millisecond)
++		close(returned)
++	}()
++
++	select {
++	case <-returned:
++	case <-time.After(250 * time.Millisecond):
++		client.writeMu.Unlock()
++		t.Fatal("CloseWithGoodbye waited indefinitely behind a stalled writer")
++	}
++	if elapsed := time.Since(started); elapsed > 200*time.Millisecond {
++		client.writeMu.Unlock()
++		t.Fatalf("CloseWithGoodbye took %v; want a hard bound below 200ms", elapsed)
++	}
++	select {
++	case <-client.Done():
++	default:
++		client.writeMu.Unlock()
++		t.Fatal("bounded close returned without cancelling the client")
++	}
++	client.writeMu.Unlock()
++}
++
+ // TestBuildSupportedRoles_Default covers the old auto-built path. Keep this
+ // test lean; a table test for every permutation of the four V1 support
+ // fields is over-investment for what's essentially a handful of if
+@@ -245,6 +423,7 @@ func TestNewClientFromConn_HandshakeAndClose(t *testing.T) {
+ 	// Capture the roles the client advertises so we can assert the override
+ 	// plumbed through to the wire.
+ 	capturedHello := make(chan ClientHello, 1)
++	capturedState := make(chan ClientStateMessage, 1)
+ 
+ 	upgrader := websocket.Upgrader{
+ 		CheckOrigin: func(*http.Request) bool { return true },
+@@ -290,10 +469,22 @@ func TestNewClientFromConn_HandshakeAndClose(t *testing.T) {
+ 
+ 		// Read client/state (the library sends this immediately after
+ 		// a successful handshake — see handshake() in client.go).
+-		if _, _, err := conn.ReadMessage(); err != nil {
++		_, stateBytes, err := conn.ReadMessage()
++		if err != nil {
+ 			t.Errorf("read client/state: %v", err)
+ 			return
+ 		}
++		if err := json.Unmarshal(stateBytes, &envelope); err != nil {
++			t.Errorf("unmarshal client/state: %v", err)
++			return
++		}
++		payloadBytes, _ = json.Marshal(envelope.Payload)
++		var state ClientStateMessage
++		if err := json.Unmarshal(payloadBytes, &state); err != nil {
++			t.Errorf("decode client/state payload: %v", err)
++			return
++		}
++		capturedState <- state
+ 
+ 		// Hold the connection open briefly so the client's read loop has
+ 		// something to read, then close.
+@@ -335,6 +526,18 @@ func TestNewClientFromConn_HandshakeAndClose(t *testing.T) {
+ 		t.Fatal("server never captured a client/hello")
+ 	}
+ 
++	select {
++	case state := <-capturedState:
++		if state.Player == nil {
++			t.Fatal("initial client/state omitted player state")
++		}
++		if state.Player.Volume != 0 || state.Player.Muted {
++			t.Fatalf("default initial state = volume %d, muted %v; want fail-safe 0,false", state.Player.Volume, state.Player.Muted)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("server never captured a client/state")
++	}
++
+ 	// ServerHello() and RawServerHello() must return the handshake data
+ 	// after Start() completes. The test server above responds with a hello
+ 	// whose ServerID is "test-server" and Name is "Test Server", so both
+diff --git a/pkg/protocol/messages.go b/pkg/protocol/messages.go
+index 2819ab7..ec1137e 100644
+--- a/pkg/protocol/messages.go
++++ b/pkg/protocol/messages.go
+@@ -91,9 +91,9 @@ type ClientStateMessage struct {
+ 
+ // PlayerState reports the player's current state per spec
+ type PlayerState struct {
+-	State  string `json:"state"`            // "synchronized", "error", or "external_source"
+-	Volume int    `json:"volume,omitempty"` // 0-100, if volume command supported
+-	Muted  bool   `json:"muted,omitempty"`  // if mute command supported
++	State  string `json:"state"`  // "synchronized", "error", or "external_source"
++	Volume int    `json:"volume"` // 0-100, if volume command supported
++	Muted  bool   `json:"muted"`  // if mute command supported
+ }
+ 
+ // ServerCommandMessage is sent as server/command with role-specific objects
+diff --git a/pkg/protocol/messages_test.go b/pkg/protocol/messages_test.go
+index 01bfc5c..9a5ca3e 100644
+--- a/pkg/protocol/messages_test.go
++++ b/pkg/protocol/messages_test.go
+@@ -8,6 +8,23 @@ import (
+ 	"testing"
+ )
+ 
++func TestPlayerStateMarshalsExplicitZeroVolumeAndUnmuted(t *testing.T) {
++	data, err := json.Marshal(ClientStateMessage{Player: &PlayerState{
++		State:  "synchronized",
++		Volume: 0,
++		Muted:  false,
++	}})
++	if err != nil {
++		t.Fatalf("marshal: %v", err)
++	}
++	got := string(data)
++	for _, want := range []string{`"volume":0`, `"muted":false`} {
++		if !strings.Contains(got, want) {
++			t.Fatalf("safe zero-volume state omitted %s: %s", want, got)
++		}
++	}
++}
++
+ func TestControllerState_RepeatShuffleRoundTrip(t *testing.T) {
+ 	cs := ControllerState{
+ 		SupportedCommands: []string{"repeat_all", "shuffle"},
+diff --git a/pkg/protocol/session/messages.go b/pkg/protocol/session/messages.go
+index 70907e3..f3c0b47 100644
+--- a/pkg/protocol/session/messages.go
++++ b/pkg/protocol/session/messages.go
+@@ -137,6 +137,29 @@ type ServerActivate struct {
+ 	SelectedPairMethod string     `json:"selected_pair_method,omitempty"`
+ }
+ 
++// UnmarshalJSON accepts the current pairing object as well as the earlier
++// draft's selected_pair_method field. The adapter advertises only PSK pairing.
++func (a *ServerActivate) UnmarshalJSON(raw []byte) error {
++	type wire ServerActivate
++	var v struct {
++		wire
++		Pairing *struct {
++			Method string `json:"method"`
++		} `json:"pairing"`
++	}
++	if err := json.Unmarshal(raw, &v); err != nil {
++		return err
++	}
++	*a = ServerActivate(v.wire)
++	if v.Pairing != nil {
++		if a.SelectedPairMethod != "" && a.SelectedPairMethod != v.Pairing.Method {
++			return fmt.Errorf("conflicting pairing methods")
++		}
++		a.SelectedPairMethod = v.Pairing.Method
++	}
++	return nil
++}
++
+ // ClientTime is the client's clock-sync probe.
+ type ClientTime struct {
+ 	ClientTransmitted int64 `json:"client_transmitted"`
+diff --git a/pkg/sendspin/player.go b/pkg/sendspin/player.go
+index 07f6f1f..ae20d23 100644
+--- a/pkg/sendspin/player.go
++++ b/pkg/sendspin/player.go
+@@ -4,6 +4,7 @@ package sendspin
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"log"
+ 	"math/rand"
+@@ -37,13 +38,15 @@ type ReconnectConfig struct {
+ 
+ // PlayerConfig holds player configuration
+ type PlayerConfig struct {
++	Security *protocol.SecureConfig
+ 	// ServerAddr is the server address (host:port)
+ 	ServerAddr string
+ 
+ 	PlayerName string
+ 
+-	// Volume is the initial volume (0-100)
++	// Volume and Muted are the initial state restored before connecting.
+ 	Volume int
++	Muted  bool
+ 
+ 	// BufferMs is the playback buffer size in milliseconds (default: 500)
+ 	BufferMs int
+@@ -94,6 +97,13 @@ type PlayerConfig struct {
+ 
+ 	OnError func(error)
+ 
++	// PersistVolumeState is called before a volume or mute change is applied or
++	// reported, so a restart cannot resurrect an older, potentially louder
++	// state after acknowledging a quieter one. Returning an error rejects the
++	// change. Calls are serialized with stream-start gain installation. A
++	// synchronous attempt to re-enter a volume API fails with ErrVolumeStateBusy.
++	PersistVolumeState func(volume int, muted bool) error
++
+ 	// Output overrides the default audio output backend.
+ 	// When nil, a malgo-backed output is created on stream start.
+ 	Output output.Output
+@@ -153,19 +163,27 @@ type PlayerStats struct {
+ // Player provides high-level audio playback from Sendspin servers.
+ // It composes a Receiver (connect/sync/decode/schedule) with an audio output backend.
+ type Player struct {
+-	config       PlayerConfig
+-	receiver     *Receiver
+-	output       output.Output
+-	state        PlayerState
+-	stateMu      stdsync.Mutex
+-	ctx          context.Context
+-	cancel       context.CancelFunc
+-	capsResolved bool // probe runs once at first Connect; reconnects reuse the cached caps
++	config                 PlayerConfig
++	receiver               *Receiver
++	output                 output.Output
++	state                  PlayerState
++	stateMu                stdsync.Mutex
++	volumeStateMu          stdsync.Mutex
++	volumeTransitionActive bool
++	volumeTransitionDone   chan struct{}
++	volumeStateVersion     uint64
++	stateReportMu          stdsync.Mutex
++	ctx                    context.Context
++	cancel                 context.CancelFunc
++	capsResolved           bool // probe runs once at first Connect; reconnects reuse the cached caps
++	closeOnce              stdsync.Once
++	audioWG                stdsync.WaitGroup
++	outputMu               stdsync.Mutex // Serializes output Open/Write/Close.
+ }
+ 
+ func NewPlayer(config PlayerConfig) (*Player, error) {
+-	if config.Volume == 0 {
+-		config.Volume = 100
++	if config.Volume < 0 || config.Volume > 100 {
++		return nil, fmt.Errorf("volume must be between 0 and 100, got %d", config.Volume)
+ 	}
+ 	if config.BufferMs == 0 {
+ 		config.BufferMs = 500
+@@ -192,7 +210,7 @@ func NewPlayer(config PlayerConfig) (*Player, error) {
+ 		state: PlayerState{
+ 			State:     "idle",
+ 			Volume:    config.Volume,
+-			Muted:     false,
++			Muted:     config.Muted,
+ 			Connected: false,
+ 		},
+ 	}, nil
+@@ -204,21 +222,47 @@ func (p *Player) Connect() error {
+ 		return err
+ 	}
+ 	if err := recv.Connect(); err != nil {
++		recv.Close()
+ 		return err
+ 	}
+ 
+ 	p.stateMu.Lock()
++	if p.ctx.Err() != nil {
++		p.stateMu.Unlock()
++		recv.Close()
++		return fmt.Errorf("player is closed")
++	}
+ 	p.receiver = recv
+-	p.state.Connected = true
++	p.state.Connected = false
+ 	p.stateMu.Unlock()
+ 
+-	p.notifyStateChange()
++	// Re-send the current state after installing the receiver. The handshake
++	// provider minimizes staleness; this serialized final report closes the
++	// remaining race with a local change during Connect.
++	if err := p.sendStateSerialized(); err != nil {
++		recv.Close()
++		p.stateMu.Lock()
++		p.receiver = nil
++		p.stateMu.Unlock()
++		return fmt.Errorf("report current state after connect: %w", err)
++	}
+ 
+-	go p.consumeAudio(recv)
++	p.stateMu.Lock()
++	if p.ctx.Err() != nil {
++		p.stateMu.Unlock()
++		recv.Close()
++		return fmt.Errorf("player is closed")
++	}
++	p.state.Connected = true
++	p.audioWG.Add(1)
++	p.stateMu.Unlock()
++
++	go func() { defer p.audioWG.Done(); p.consumeAudio(recv) }()
+ 
+ 	if p.config.Reconnect.Enabled {
+ 		go p.runReconnectLoop(recv)
+ 	}
++	p.notifyStateChange()
+ 
+ 	return nil
+ }
+@@ -226,6 +270,7 @@ func (p *Player) Connect() error {
+ func (p *Player) buildReceiver(addr string) (*Receiver, error) {
+ 	p.ensureCapsResolved()
+ 	return NewReceiver(ReceiverConfig{
++		Security:       p.config.Security,
+ 		ServerAddr:     addr,
+ 		PlayerName:     p.config.PlayerName,
+ 		BufferMs:       p.config.BufferMs,
+@@ -241,12 +286,25 @@ func (p *Player) buildReceiver(addr string) (*Receiver, error) {
+ 		OnStreamStart:  p.onStreamStart,
+ 		OnStreamEnd:    p.onStreamEnd,
+ 		OnError:        p.config.OnError,
++		InitialPlayerStateProvider: func() protocol.PlayerState {
++			p.stateMu.Lock()
++			defer p.stateMu.Unlock()
++			return protocol.PlayerState{
++				State:  "synchronized",
++				Volume: p.state.Volume,
++				Muted:  p.state.Muted,
++			}
++		},
+ 		OnCommand: func(cmd protocol.PlayerCommand) {
++			var err error
+ 			switch cmd.Command {
+ 			case "volume":
+-				p.SetVolume(cmd.Volume)
++				err = p.SetVolume(cmd.Volume)
+ 			case "mute":
+-				p.Mute(cmd.Mute)
++				err = p.Mute(cmd.Mute)
++			}
++			if err != nil {
++				p.notifyError(fmt.Errorf("reject %s command: %w", cmd.Command, err))
+ 			}
+ 		},
+ 	})
+@@ -305,6 +363,10 @@ func (p *Player) runReconnectLoop(initial *Receiver) {
+ 			return
+ 		case <-current.Done():
+ 		}
++		// Retire the old generation before attempting another connection:
++		// cancellation alone does not release its scheduler or decoder.
++		current.Close()
++		p.audioWG.Wait()
+ 
+ 		// Connection lost. Enter reconnecting state and back off.
+ 		select {
+@@ -323,16 +385,38 @@ func (p *Player) runReconnectLoop(initial *Receiver) {
+ 		if !ok {
+ 			return
+ 		}
++		p.stateMu.Lock()
++		if p.ctx.Err() != nil {
++			p.stateMu.Unlock()
++			next.Close()
++			return
++		}
+ 		current = next
++		p.receiver = current
++		p.state.Connected = false
++		p.stateMu.Unlock()
++		if err := p.sendStateSerialized(); err != nil {
++			p.notifyError(fmt.Errorf("report current state after reconnect: %w", err))
++			current.Close()
++			p.stateMu.Lock()
++			p.receiver = nil
++			p.stateMu.Unlock()
++			continue
++		}
+ 
+ 		p.stateMu.Lock()
+-		p.receiver = current
++		if p.ctx.Err() != nil {
++			p.stateMu.Unlock()
++			current.Close()
++			return
++		}
+ 		p.state.Connected = true
++		p.audioWG.Add(1)
+ 		p.stateMu.Unlock()
+ 
++		recv := current
++		go func() { defer p.audioWG.Done(); p.consumeAudio(recv) }()
+ 		p.notifyStateChange()
+-
+-		go p.consumeAudio(current)
+ 	}
+ }
+ 
+@@ -373,6 +457,7 @@ func (p *Player) reconnectWithBackoff() (*Receiver, bool) {
+ 				log.Printf("Reconnect: connected to %s on attempt %d", addr, attempt)
+ 				return recv, true
+ 			}
++			recv.Close()
+ 		}
+ 		log.Printf("Reconnect attempt %d to %s failed: %v", attempt, addr, err)
+ 
+@@ -392,6 +477,11 @@ func jitter(d time.Duration, frac float64) time.Duration {
+ }
+ 
+ func (p *Player) onStreamStart(format audio.Format) {
++	p.outputMu.Lock()
++	if p.ctx.Err() != nil {
++		p.outputMu.Unlock()
++		return
++	}
+ 	p.stateMu.Lock()
+ 	if p.output == nil {
+ 		p.output = output.NewMalgo(p.config.AudioDevice)
+@@ -400,26 +490,33 @@ func (p *Player) onStreamStart(format audio.Format) {
+ 	p.stateMu.Unlock()
+ 
+ 	if o == nil {
++		p.outputMu.Unlock()
+ 		return
+ 	}
+ 
+-	if err := o.Open(format.SampleRate, format.Channels, format.BitDepth); err != nil {
++	err := o.Open(format.SampleRate, format.Channels, format.BitDepth)
++	p.outputMu.Unlock()
++	if err != nil {
+ 		p.notifyError(fmt.Errorf("failed to initialize output: %w", err))
+ 		return
+ 	}
+ 
++	// Wait only for persistence/state commit, then release the transition before
++	// invoking the output. Version reconciliation prevents a stale stream-start
++	// snapshot from overwriting a newer control change.
++	p.waitBeginVolumeTransition()
+ 	p.stateMu.Lock()
+-	vol := p.state.Volume
+-	mut := p.state.Muted
++	volume := p.state.Volume
++	muted := p.state.Muted
++	version := p.volumeStateVersion
+ 	p.state.Codec = format.Codec
+ 	p.state.SampleRate = format.SampleRate
+ 	p.state.Channels = format.Channels
+ 	p.state.BitDepth = format.BitDepth
+ 	p.state.State = "playing"
+ 	p.stateMu.Unlock()
+-
+-	o.SetVolume(vol)
+-	o.SetMuted(mut)
++	p.endVolumeTransition()
++	p.applyOutputVolumeStateConsistent(o, volume, muted, version)
+ 	p.notifyStateChange()
+ }
+ 
+@@ -432,6 +529,10 @@ func (p *Player) onStreamEnd() {
+ 
+ func (p *Player) consumeAudio(recv *Receiver) {
+ 	for {
++		// Do not drain old buffered audio once its connection has ended.
++		if recv.ctx.Err() != nil || p.ctx.Err() != nil {
++			return
++		}
+ 		select {
+ 		case buf, ok := <-recv.Output():
+ 			if !ok {
+@@ -442,14 +543,27 @@ func (p *Player) consumeAudio(recv *Receiver) {
+ 				p.config.ProcessCallback(buf.Samples)
+ 			}
+ 
+-			if p.output != nil {
+-				if err := p.output.Write(buf.Samples); err != nil {
+-					p.notifyError(fmt.Errorf("playback error: %w", err))
+-				}
++			p.outputMu.Lock()
++			if recv.ctx.Err() != nil || p.ctx.Err() != nil {
++				p.outputMu.Unlock()
++				return
++			}
++			p.stateMu.Lock()
++			o := p.output
++			p.stateMu.Unlock()
++			var err error
++			if o != nil {
++				err = o.Write(buf.Samples)
++			}
++			p.outputMu.Unlock()
++			if err != nil {
++				p.notifyError(fmt.Errorf("playback error: %w", err))
+ 			}
+ 
+ 		case <-p.ctx.Done():
+ 			return
++		case <-recv.Done():
++			return
+ 		}
+ 	}
+ }
+@@ -493,64 +607,191 @@ func (p *Player) Stop() error {
+ 	return p.sendState()
+ }
+ 
+-// SetVolume sets the volume (0-100)
++var ErrVolumeStateBusy = errors.New("volume state transition already in progress")
++
++func (p *Player) tryBeginVolumeTransition() error {
++	p.volumeStateMu.Lock()
++	defer p.volumeStateMu.Unlock()
++	if p.volumeTransitionActive {
++		return ErrVolumeStateBusy
++	}
++	p.volumeTransitionActive = true
++	p.volumeTransitionDone = make(chan struct{})
++	return nil
++}
++
++func (p *Player) waitBeginVolumeTransition() {
++	for {
++		p.volumeStateMu.Lock()
++		if !p.volumeTransitionActive {
++			p.volumeTransitionActive = true
++			p.volumeTransitionDone = make(chan struct{})
++			p.volumeStateMu.Unlock()
++			return
++		}
++		done := p.volumeTransitionDone
++		p.volumeStateMu.Unlock()
++		<-done
++	}
++}
++
++func (p *Player) endVolumeTransition() {
++	p.volumeStateMu.Lock()
++	done := p.volumeTransitionDone
++	p.volumeTransitionActive = false
++	p.volumeTransitionDone = nil
++	if done != nil {
++		close(done)
++	}
++	p.volumeStateMu.Unlock()
++}
++
++// SetVolume sets the volume (0-100). Volume commands received while muted are
++// ignored so a server's conventional volume=0 companion command cannot erase
++// the level that should be restored on unmute.
+ func (p *Player) SetVolume(volume int) error {
+-	if volume < 0 {
+-		volume = 0
++	if volume < 0 || volume > 100 {
++		return fmt.Errorf("volume must be between 0 and 100, got %d", volume)
+ 	}
+-	if volume > 100 {
+-		volume = 100
++	if err := p.tryBeginVolumeTransition(); err != nil {
++		return err
+ 	}
++
+ 	p.stateMu.Lock()
+ 	muted := p.state.Muted
+-	if !muted {
+-		p.state.Volume = volume
+-	}
+-	o := p.output
+-	r := p.receiver
+-	connected := p.state.Connected
++	currentVolume := p.state.Volume
+ 	p.stateMu.Unlock()
+-
+-	// While muted the volume change is ignored for state and output alike;
+-	// applying it to only one of them would leave the output gain diverging
+-	// from the volume the server displays (silent audio after unmute).
+-	if o != nil && !muted {
+-		o.SetVolume(volume)
++	if muted || currentVolume == volume {
++		p.endVolumeTransition()
++		return nil
++	}
++	changed, o, version, err := p.commitVolumeState(volume, muted)
++	p.endVolumeTransition()
++	if err != nil {
++		return err
+ 	}
++	p.applyOutputVolumeStateConsistent(o, volume, muted, version)
++	p.reportVolumeStateChange(changed)
++	return nil
++}
+ 
+-	if r != nil && connected {
+-		p.sendState()
++// SetVolumeState atomically applies a paired volume/mute state. It is used by
++// controls that change both values together so they cannot briefly unmute at
++// a stale gain or persist two inconsistent intermediate states.
++func (p *Player) SetVolumeState(volume int, muted bool) error {
++	if volume < 0 || volume > 100 {
++		return fmt.Errorf("volume must be between 0 and 100, got %d", volume)
++	}
++	if err := p.tryBeginVolumeTransition(); err != nil {
++		return err
+ 	}
+ 
+-	p.notifyStateChange()
++	changed, o, version, err := p.commitVolumeState(volume, muted)
++	p.endVolumeTransition()
++	if err != nil {
++		return err
++	}
++	p.applyOutputVolumeStateConsistent(o, volume, muted, version)
++	p.reportVolumeStateChange(changed)
+ 	return nil
+ }
+ 
+ func (p *Player) Mute(muted bool) error {
++	if err := p.tryBeginVolumeTransition(); err != nil {
++		return err
++	}
+ 	p.stateMu.Lock()
+-	p.state.Muted = muted
+-	vol := p.state.Volume
++	volume := p.state.Volume
++	p.stateMu.Unlock()
++	changed, o, version, err := p.commitVolumeState(volume, muted)
++	p.endVolumeTransition()
++	if err != nil {
++		return err
++	}
++	p.applyOutputVolumeStateConsistent(o, volume, muted, version)
++	p.reportVolumeStateChange(changed)
++	return nil
++}
++
++// commitVolumeState persists and commits one complete transition while the
++// caller owns the transition flag. No mutex is held while persistence runs.
++func (p *Player) commitVolumeState(volume int, muted bool) (bool, output.Output, uint64, error) {
++	p.stateMu.Lock()
++	currentVolume := p.state.Volume
++	currentMuted := p.state.Muted
+ 	o := p.output
+-	r := p.receiver
+-	connected := p.state.Connected
++	version := p.volumeStateVersion
+ 	p.stateMu.Unlock()
++	if currentVolume == volume && currentMuted == muted {
++		return false, o, version, nil
++	}
+ 
+-	if o != nil {
+-		o.SetMuted(muted)
+-		if !muted {
+-			// Resync the output gain with the stored volume on unmute:
+-			// SetVolume drops volume changes that arrive while muted, so
+-			// the output may hold a stale value.
+-			o.SetVolume(vol)
++	if p.config.PersistVolumeState != nil {
++		if err := p.config.PersistVolumeState(volume, muted); err != nil {
++			return false, o, version, fmt.Errorf("persist volume state before applying change: %w", err)
+ 		}
+ 	}
+ 
+-	if r != nil && connected {
+-		p.sendState()
++	p.stateMu.Lock()
++	p.state.Volume = volume
++	p.state.Muted = muted
++	p.volumeStateVersion++
++	version = p.volumeStateVersion
++	o = p.output
++	p.stateMu.Unlock()
++	return true, o, version, nil
++}
++
++// applyOutputVolumeState uses an order that is fail-safe at both edges:
++// muting happens before a gain change; unmuting happens only after the desired
++// gain is installed.
++func applyOutputVolumeState(o output.Output, volume int, muted bool) {
++	if o == nil {
++		return
++	}
++	if paired, ok := o.(output.VolumeStateSetter); ok {
++		paired.SetVolumeState(volume, muted)
++		return
++	}
++	if muted {
++		o.SetMuted(true)
++		o.SetVolume(volume)
++		return
+ 	}
++	o.SetVolume(volume)
++	o.SetMuted(false)
++}
+ 
++// applyOutputVolumeStateConsistent invokes no external code under a Player
++// mutex. If an output setter synchronously re-enters Player and commits a newer
++// state, the version check reapplies that newer state before returning.
++func (p *Player) applyOutputVolumeStateConsistent(o output.Output, volume int, muted bool, version uint64) {
++	for o != nil {
++		applyOutputVolumeState(o, volume, muted)
++
++		p.stateMu.Lock()
++		if p.volumeStateVersion == version {
++			p.stateMu.Unlock()
++			return
++		}
++		o = p.output
++		volume = p.state.Volume
++		muted = p.state.Muted
++		version = p.volumeStateVersion
++		p.stateMu.Unlock()
++	}
++}
++
++// reportVolumeStateChange deliberately runs after volumeStateMu is released;
++// network and user callbacks may synchronously call back into Player.
++func (p *Player) reportVolumeStateChange(changed bool) {
++	if !changed {
++		return
++	}
++	if err := p.sendStateSerialized(); err != nil {
++		p.notifyError(fmt.Errorf("report volume state: %w", err))
++	}
+ 	p.notifyStateChange()
+-	return nil
+ }
+ 
+ func (p *Player) Status() PlayerState {
+@@ -581,26 +822,35 @@ func (p *Player) Stats() PlayerStats {
+ 
+ func (p *Player) Close() error {
+ 	p.cancel()
+-
+-	p.stateMu.Lock()
+-	r := p.receiver
+-	o := p.output
+-	p.stateMu.Unlock()
+-
+-	if r != nil {
+-		r.Close()
+-	}
+-
+-	if o != nil {
+-		o.Close()
++	didClose := false
++	p.closeOnce.Do(func() {
++		p.stateMu.Lock()
++		r := p.receiver
++		p.stateMu.Unlock()
++		if r != nil {
++			r.Close()
++		}
++		// Cancellation prevents new receiver installation and output work.
++		// Join in-flight Open/Write, not whole callback-bearing goroutines:
++		// a state/error callback may itself request shutdown.
++		p.outputMu.Lock()
++		p.stateMu.Lock()
++		o := p.output
++		p.stateMu.Unlock()
++		if o != nil {
++			o.Close()
++		}
++		p.outputMu.Unlock()
++		p.stateMu.Lock()
++		p.state.Connected = false
++		p.state.State = "idle"
++		p.stateMu.Unlock()
++		didClose = true
++	})
++	if didClose {
++		p.notifyStateChange()
+ 	}
+ 
+-	p.stateMu.Lock()
+-	p.state.Connected = false
+-	p.state.State = "idle"
+-	p.stateMu.Unlock()
+-	p.notifyStateChange()
+-
+ 	return nil
+ }
+ 
+@@ -663,12 +913,18 @@ func (p *Player) RequestFormat(req FormatRequest) error {
+ func (p *Player) EnterExternalSource() error {
+ 	p.stateMu.Lock()
+ 	r := p.receiver
++	volume := p.state.Volume
++	muted := p.state.Muted
+ 	p.stateMu.Unlock()
+ 
+ 	if r == nil || r.client == nil {
+ 		return fmt.Errorf("not connected")
+ 	}
+-	if err := r.client.SendState(protocol.PlayerState{State: "external_source"}); err != nil {
++	if err := r.client.SendState(protocol.PlayerState{
++		State:  "external_source",
++		Volume: volume,
++		Muted:  muted,
++	}); err != nil {
+ 		return err
+ 	}
+ 	p.stateMu.Lock()
+@@ -701,6 +957,12 @@ func (p *Player) ExitExternalSource() error {
+ 
+ }
+ 
++func (p *Player) sendStateSerialized() error {
++	p.stateReportMu.Lock()
++	defer p.stateReportMu.Unlock()
++	return p.sendState()
++}
++
+ func (p *Player) sendState() error {
+ 	p.stateMu.Lock()
+ 	r := p.receiver
+diff --git a/pkg/sendspin/player_test.go b/pkg/sendspin/player_test.go
+index 58ad894..d16cb29 100644
+--- a/pkg/sendspin/player_test.go
++++ b/pkg/sendspin/player_test.go
+@@ -4,8 +4,14 @@ package sendspin
+ 
+ import (
+ 	"context"
++	"errors"
++	"fmt"
++	"sync"
+ 	"testing"
+ 	"time"
++
++	"github.com/Sendspin/sendspin-go/pkg/audio"
++	"github.com/Sendspin/sendspin-go/pkg/protocol"
+ )
+ 
+ // TestPlayer_RequestFormatNotConnected guards #127: RequestFormat must fail
+@@ -59,6 +65,20 @@ func TestNewPlayer_Defaults(t *testing.T) {
+ 	}
+ }
+ 
++func TestNewPlayer_AllowsZeroVolume(t *testing.T) {
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Safe Startup Player",
++		Volume:     0,
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++	if got := player.Status().Volume; got != 0 {
++		t.Fatalf("zero-volume startup became %d, want 0", got)
++	}
++}
++
+ func TestNewPlayer_ProcessCallbackStored(t *testing.T) {
+ 	player, _ := NewPlayer(PlayerConfig{
+ 		ServerAddr:      "localhost:8927",
+@@ -293,6 +313,177 @@ func TestPlayer_EnsureCapsResolved_RunsOnce(t *testing.T) {
+ 	}
+ }
+ 
++func TestPlayerConnectReportsConfiguredVolume(t *testing.T) {
++	server, err := NewServer(ServerConfig{
++		Port:   0,
++		Name:   "Initial Volume Test Server",
++		Source: NewTestTone(48000, 2),
++	})
++	if err != nil {
++		t.Fatalf("NewServer: %v", err)
++	}
++
++	events, unsubscribe := server.Group().Subscribe()
++	defer unsubscribe()
++
++	errChan := make(chan error, 1)
++	go func() { errChan <- server.Start() }()
++	defer func() {
++		server.Stop()
++		select {
++		case <-errChan:
++		case <-time.After(5 * time.Second):
++			t.Error("server stop timeout")
++		}
++	}()
++
++	port := waitForServerPort(t, server)
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr:    fmt.Sprintf("localhost:%d", port),
++		PlayerName:    "Initial Volume Test Player",
++		ClientID:      "initial-volume-test-player",
++		Volume:        37,
++		MaxSampleRate: 48000,
++		MaxBitDepth:   16,
++		Output:        &fakeVolumeOutput{},
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++	defer player.Close()
++
++	if err := player.Connect(); err != nil {
++		t.Fatalf("Player.Connect: %v", err)
++	}
++
++	deadline := time.After(3 * time.Second)
++	for {
++		select {
++		case event := <-events:
++			state, ok := event.(ClientStateChangedEvent)
++			if !ok {
++				continue
++			}
++			if state.Volume != 37 {
++				t.Fatalf("initial client/state volume = %d, want configured volume 37", state.Volume)
++			}
++			return
++		case <-deadline:
++			t.Fatal("timed out waiting for initial client/state")
++		}
++	}
++}
++
++func TestPlayer_CommandBurstPersistsAndAcknowledgesEveryTransition(t *testing.T) {
++	server, err := NewServer(ServerConfig{
++		Port:   0,
++		Name:   "Control Burst Test Server",
++		Source: NewTestTone(48000, 2),
++	})
++	if err != nil {
++		t.Fatalf("NewServer: %v", err)
++	}
++	events, unsubscribe := server.Group().Subscribe()
++	defer unsubscribe()
++	errChan := make(chan error, 1)
++	go func() { errChan <- server.Start() }()
++	defer func() {
++		server.Stop()
++		select {
++		case <-errChan:
++		case <-time.After(5 * time.Second):
++			t.Error("server stop timeout")
++		}
++	}()
++
++	persisted := make(chan protocol.PlayerState, 25)
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr:    fmt.Sprintf("localhost:%d", waitForServerPort(t, server)),
++		PlayerName:    "Control Burst Test Player",
++		ClientID:      "control-burst-test-player",
++		Volume:        0,
++		MaxSampleRate: 48000,
++		MaxBitDepth:   16,
++		Output:        &fakeVolumeOutput{},
++		PersistVolumeState: func(volume int, muted bool) error {
++			// Make command handling slow enough to saturate the ten-slot
++			// protocol queue while the server writes the burst.
++			time.Sleep(10 * time.Millisecond)
++			persisted <- protocol.PlayerState{Volume: volume, Muted: muted}
++			return nil
++		},
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++	defer player.Close()
++	if err := player.Connect(); err != nil {
++		t.Fatalf("Player.Connect: %v", err)
++	}
++
++	var serverClient *ServerClient
++	joinDeadline := time.After(3 * time.Second)
++	for serverClient == nil {
++		select {
++		case event := <-events:
++			if joined, ok := event.(ClientJoinedEvent); ok {
++				serverClient = joined.Client
++			}
++		case <-joinDeadline:
++			t.Fatal("timed out waiting for player join")
++		}
++	}
++
++	commands := make([]protocol.PlayerCommand, 0, 25)
++	wantStates := make([]protocol.PlayerState, 0, 25)
++	for volume := 1; volume <= 24; volume++ {
++		commands = append(commands, protocol.PlayerCommand{Command: "volume", Volume: volume})
++		wantStates = append(wantStates, protocol.PlayerState{Volume: volume})
++	}
++	commands = append(commands, protocol.PlayerCommand{Command: "mute", Mute: true})
++	wantStates = append(wantStates, protocol.PlayerState{Volume: 24, Muted: true})
++	for _, command := range commands {
++		command := command
++		if err := serverClient.Send("server/command", protocol.ServerCommandMessage{Player: &command}); err != nil {
++			t.Fatalf("send %s command: %v", command.Command, err)
++		}
++	}
++
++	persistDeadline := time.After(5 * time.Second)
++	for i, want := range wantStates {
++		select {
++		case got := <-persisted:
++			if got.Volume != want.Volume || got.Muted != want.Muted {
++				t.Fatalf("persisted transition %d = (%d,%v), want (%d,%v)",
++					i, got.Volume, got.Muted, want.Volume, want.Muted)
++			}
++		case <-persistDeadline:
++			t.Fatalf("persisted only %d/%d command transitions", i, len(wantStates))
++		}
++	}
++
++	ackDeadline := time.After(5 * time.Second)
++	for i := 0; i < len(wantStates); {
++		select {
++		case event := <-events:
++			state, ok := event.(ClientStateChangedEvent)
++			if !ok {
++				continue
++			}
++			want := wantStates[i]
++			if state.Volume == want.Volume && state.Muted == want.Muted {
++				i++
++			}
++		case <-ackDeadline:
++			t.Fatalf("server acknowledged only %d/%d command transitions", i, len(wantStates))
++		}
++	}
++	if serverClient.Volume() != 24 || !serverClient.Muted() {
++		t.Fatalf("final server state = (%d,%v), want (24,true)",
++			serverClient.Volume(), serverClient.Muted())
++	}
++}
++
+ func TestPlayer_MutePreservesVolume(t *testing.T) {
+ 	player, _ := NewPlayer(PlayerConfig{
+ 		ServerAddr: "localhost:8927",
+@@ -324,6 +515,156 @@ func (f *fakeVolumeOutput) SetVolume(v int)                               { f.vo
+ func (f *fakeVolumeOutput) SetMuted(m bool)                               { f.muted = m }
+ func (f *fakeVolumeOutput) Close() error                                  { return nil }
+ 
++type pairedVolumeOutput struct {
++	volume        int
++	muted         bool
++	pairedCalls   int
++	separateCalls int
++}
++
++func (f *pairedVolumeOutput) Open(sampleRate, channels, bitDepth int) error { return nil }
++func (f *pairedVolumeOutput) Write(samples []int32) error                   { return nil }
++func (f *pairedVolumeOutput) Close() error                                  { return nil }
++func (f *pairedVolumeOutput) SetVolume(volume int) {
++	f.separateCalls++
++	f.volume = volume
++}
++func (f *pairedVolumeOutput) SetMuted(muted bool) {
++	f.separateCalls++
++	f.muted = muted
++}
++func (f *pairedVolumeOutput) SetVolumeState(volume int, muted bool) {
++	f.pairedCalls++
++	f.volume = volume
++	f.muted = muted
++}
++
++func TestApplyOutputVolumeStateUsesAtomicPairWhenSupported(t *testing.T) {
++	out := &pairedVolumeOutput{}
++	applyOutputVolumeState(out, 37, false)
++	if out.pairedCalls != 1 || out.separateCalls != 0 {
++		t.Fatalf("paired calls=%d separate calls=%d, want 1 and 0", out.pairedCalls, out.separateCalls)
++	}
++	if out.volume != 37 || out.muted {
++		t.Fatalf("output state = (%d, %v), want (37, false)", out.volume, out.muted)
++	}
++}
++
++type reentrantPairedOutput struct {
++	player    *Player
++	reentered bool
++	nestedErr error
++	volume    int
++	muted     bool
++}
++
++func (f *reentrantPairedOutput) Open(sampleRate, channels, bitDepth int) error { return nil }
++func (f *reentrantPairedOutput) Write(samples []int32) error                   { return nil }
++func (f *reentrantPairedOutput) Close() error                                  { return nil }
++func (f *reentrantPairedOutput) SetVolume(volume int)                          { f.volume = volume }
++func (f *reentrantPairedOutput) SetMuted(muted bool)                           { f.muted = muted }
++func (f *reentrantPairedOutput) SetVolumeState(volume int, muted bool) {
++	if !f.reentered {
++		f.reentered = true
++		f.nestedErr = f.player.Mute(true)
++	}
++	// Deliberately publish the outer state after re-entry. Player's version
++	// reconciliation must correct this stale write before returning.
++	f.volume = volume
++	f.muted = muted
++}
++
++func TestPlayer_OutputReentryConvergesToNewestStateWithoutDeadlock(t *testing.T) {
++	out := &reentrantPairedOutput{}
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Reentrant Output Player",
++		Volume:     20,
++		Output:     out,
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++	out.player = player
++
++	done := make(chan error, 1)
++	go func() { done <- player.SetVolume(10) }()
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("SetVolume: %v", err)
++		}
++	case <-time.After(500 * time.Millisecond):
++		t.Fatal("SetVolume deadlocked when output re-entered Mute")
++	}
++	if out.nestedErr != nil {
++		t.Fatalf("reentrant Mute: %v", out.nestedErr)
++	}
++	state := player.Status()
++	if state.Volume != 10 || !state.Muted || out.volume != 10 || !out.muted {
++		t.Fatalf("player/output diverged: state=(%d,%v) output=(%d,%v)", state.Volume, state.Muted, out.volume, out.muted)
++	}
++}
++
++func TestPlayer_SetVolumeRejectsChangeWhenPersistenceFails(t *testing.T) {
++	out := &fakeVolumeOutput{volume: 40}
++	var attemptedVolume int
++	var attemptedMuted bool
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Safe Persistence Player",
++		Volume:     40,
++		Output:     out,
++		PersistVolumeState: func(volume int, muted bool) error {
++			attemptedVolume = volume
++			attemptedMuted = muted
++			return errors.New("disk full")
++		},
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++
++	if err := player.SetVolume(10); err == nil {
++		t.Fatal("SetVolume succeeded despite persistence failure")
++	}
++	if attemptedVolume != 10 || attemptedMuted {
++		t.Fatalf("persistence attempt = (%d, %v), want (10, false)", attemptedVolume, attemptedMuted)
++	}
++	if got := player.Status().Volume; got != 40 {
++		t.Fatalf("stored volume changed to %d after persistence failure, want 40", got)
++	}
++	if out.volume != 40 {
++		t.Fatalf("output volume changed to %d after persistence failure, want 40", out.volume)
++	}
++}
++
++func TestPlayer_MuteRejectsChangeWhenPersistenceFails(t *testing.T) {
++	out := &fakeVolumeOutput{volume: 40}
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Safe Persistence Player",
++		Volume:     40,
++		Output:     out,
++		PersistVolumeState: func(volume int, muted bool) error {
++			return errors.New("read-only filesystem")
++		},
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++
++	if err := player.Mute(true); err == nil {
++		t.Fatal("Mute succeeded despite persistence failure")
++	}
++	if player.Status().Muted {
++		t.Fatal("stored mute state changed after persistence failure")
++	}
++	if out.muted {
++		t.Fatal("output muted state changed after persistence failure")
++	}
++}
++
+ // A volume command arriving while muted (Music Assistant sends volume 0
+ // alongside mute) must not desync the output gain from the stored volume:
+ // the output multiplier is (volume/100)^1.5 independent of mute, so a stale
+@@ -355,3 +696,209 @@ func TestPlayer_SetVolumeWhileMuted_OutputStaysInSync(t *testing.T) {
+ 		t.Error("output still muted after unmute")
+ 	}
+ }
++
++type blockingFirstVolumeOutput struct {
++	mu           sync.Mutex
++	volume       int
++	muted        bool
++	firstCall    chan struct{}
++	releaseFirst chan struct{}
++	once         sync.Once
++}
++
++func (f *blockingFirstVolumeOutput) Open(sampleRate, channels, bitDepth int) error { return nil }
++func (f *blockingFirstVolumeOutput) Write(samples []int32) error                   { return nil }
++func (f *blockingFirstVolumeOutput) Close() error                                  { return nil }
++func (f *blockingFirstVolumeOutput) SetVolume(volume int) {
++	blocked := false
++	f.once.Do(func() {
++		blocked = true
++		close(f.firstCall)
++	})
++	if blocked {
++		<-f.releaseFirst
++	}
++	f.mu.Lock()
++	f.volume = volume
++	f.mu.Unlock()
++}
++func (f *blockingFirstVolumeOutput) SetMuted(muted bool) {
++	f.mu.Lock()
++	f.muted = muted
++	f.mu.Unlock()
++}
++func (f *blockingFirstVolumeOutput) currentVolume() int {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return f.volume
++}
++
++func TestPlayer_StreamStartCannotOverwriteConcurrentQuieterVolume(t *testing.T) {
++	out := &blockingFirstVolumeOutput{
++		volume:       100,
++		firstCall:    make(chan struct{}),
++		releaseFirst: make(chan struct{}),
++	}
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Concurrent Volume Player",
++		Volume:     100,
++		Output:     out,
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++
++	streamDone := make(chan struct{})
++	go func() {
++		player.onStreamStart(audio.Format{Codec: "pcm", SampleRate: 48000, Channels: 2, BitDepth: 16})
++		close(streamDone)
++	}()
++	<-out.firstCall
++
++	volumeDone := make(chan error, 1)
++	go func() { volumeDone <- player.SetVolume(10) }()
++
++	var volumeErr error
++	select {
++	case volumeErr = <-volumeDone:
++		// The unsafe implementation lets the quieter command overtake the
++		// blocked stream-start write. Release that stale write only after the
++		// command returned so the final-value assertion catches the overwrite.
++		close(out.releaseFirst)
++	case <-time.After(100 * time.Millisecond):
++		// The serialized implementation blocks the command behind stream start.
++		close(out.releaseFirst)
++		volumeErr = <-volumeDone
++	}
++	if volumeErr != nil {
++		t.Fatalf("SetVolume: %v", volumeErr)
++	}
++	<-streamDone
++
++	if got := out.currentVolume(); got != 10 {
++		t.Fatalf("output volume = %d after concurrent quieter change, want 10", got)
++	}
++}
++
++func TestPlayer_SetVolumeRejectsOutOfRangeCommands(t *testing.T) {
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Range Validation Player",
++		Volume:     20,
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++	for _, volume := range []int{-1, 101} {
++		if err := player.SetVolume(volume); err == nil {
++			t.Fatalf("SetVolume(%d) succeeded, want rejection", volume)
++		}
++		if got := player.Status().Volume; got != 20 {
++			t.Fatalf("SetVolume(%d) changed volume to %d", volume, got)
++		}
++	}
++}
++
++func TestPlayer_SetVolumeStateRejectsWholePairWhenPersistenceFails(t *testing.T) {
++	out := &fakeVolumeOutput{volume: 20}
++	player, err := NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Paired Persistence Failure Player",
++		Volume:     20,
++		Output:     out,
++		PersistVolumeState: func(int, bool) error {
++			return errors.New("disk full")
++		},
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++	if err := player.SetVolumeState(90, true); err == nil {
++		t.Fatal("SetVolumeState succeeded despite persistence failure")
++	}
++	state := player.Status()
++	if state.Volume != 20 || state.Muted {
++		t.Fatalf("state changed after rejected pair: %+v", state)
++	}
++	if out.volume != 20 || out.muted {
++		t.Fatalf("output changed after rejected pair: volume=%d muted=%v", out.volume, out.muted)
++	}
++}
++
++func TestPlayer_StateCallbackCanReenterVolumeAPI(t *testing.T) {
++	var player *Player
++	reentered := false
++	var callbackErr error
++	var err error
++	player, err = NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Reentrant State Callback Player",
++		Volume:     20,
++		OnStateChange: func(state PlayerState) {
++			if state.Volume == 10 && !reentered {
++				reentered = true
++				callbackErr = player.Mute(true)
++			}
++		},
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++	done := make(chan error, 1)
++	go func() { done <- player.SetVolume(10) }()
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("SetVolume: %v", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("SetVolume deadlocked when OnStateChange re-entered Mute")
++	}
++	if callbackErr != nil {
++		t.Fatalf("reentrant Mute: %v", callbackErr)
++	}
++	state := player.Status()
++	if state.Volume != 10 || !state.Muted {
++		t.Fatalf("reentrant final state = %+v, want volume 10 muted", state)
++	}
++}
++
++func TestPlayer_PersistenceCallbackReentryFailsClosedWithoutDeadlock(t *testing.T) {
++	var player *Player
++	var nestedErr error
++	var once sync.Once
++	var err error
++	player, err = NewPlayer(PlayerConfig{
++		ServerAddr: "localhost:8927",
++		PlayerName: "Reentrant Persistence Player",
++		Volume:     20,
++		PersistVolumeState: func(volume int, muted bool) error {
++			once.Do(func() {
++				nestedErr = player.Mute(true)
++			})
++			return nil
++		},
++	})
++	if err != nil {
++		t.Fatalf("NewPlayer: %v", err)
++	}
++
++	done := make(chan error, 1)
++	go func() { done <- player.SetVolume(10) }()
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("outer SetVolume: %v", err)
++		}
++	case <-time.After(500 * time.Millisecond):
++		t.Fatal("SetVolume deadlocked when persistence callback re-entered Mute")
++	}
++	if nestedErr == nil {
++		t.Fatal("reentrant Mute unexpectedly succeeded during active persistence")
++	}
++	state := player.Status()
++	if state.Volume != 10 || state.Muted {
++		t.Fatalf("state after rejected reentry = (%d, %v), want (10, false)", state.Volume, state.Muted)
++	}
++}
+diff --git a/pkg/sendspin/receiver.go b/pkg/sendspin/receiver.go
+index 3143860..906172e 100644
+--- a/pkg/sendspin/receiver.go
++++ b/pkg/sendspin/receiver.go
+@@ -30,7 +30,11 @@ const (
+ // to drain pending updates whose server timestamp has elapsed.
+ const metadataApplyTickInterval = 100 * time.Millisecond
+ 
++// receiverGoodbyeTimeout bounds advisory shutdown I/O before forced close.
++const receiverGoodbyeTimeout = 250 * time.Millisecond
++
+ type ReceiverConfig struct {
++	Security       *protocol.SecureConfig
+ 	ServerAddr     string
+ 	PlayerName     string
+ 	BufferMs       int
+@@ -42,14 +46,16 @@ type ReceiverConfig struct {
+ 	// MaxBitDepth caps the highest BitDepth advertised to the server.  0 = no cap.
+ 	MaxBitDepth int
+ 	// ClientID is the already-resolved client_id to advertise in client/hello.
+-	ClientID       string
+-	DeviceInfo     DeviceInfo
+-	DecoderFactory func(audio.Format) (decode.Decoder, error)
+-	OnMetadata     func(Metadata)
+-	OnStreamStart  func(audio.Format)
+-	OnStreamEnd    func()
+-	OnError        func(error)
+-	OnCommand      func(protocol.PlayerCommand)
++	ClientID                   string
++	DeviceInfo                 DeviceInfo
++	DecoderFactory             func(audio.Format) (decode.Decoder, error)
++	OnMetadata                 func(Metadata)
++	OnStreamStart              func(audio.Format)
++	OnStreamEnd                func()
++	OnError                    func(error)
++	OnCommand                  func(protocol.PlayerCommand)
++	InitialPlayerState         *protocol.PlayerState
++	InitialPlayerStateProvider func() protocol.PlayerState
+ }
+ 
+ type ReceiverStats struct {
+@@ -62,23 +68,26 @@ type ReceiverStats struct {
+ }
+ 
+ type Receiver struct {
+-	config          ReceiverConfig
+-	client          *protocol.Client
+-	clockSync       *sync.ClockSync
+-	scheduler       *Scheduler
+-	decoder         decode.Decoder
+-	format          audio.Format
+-	output          chan audio.Buffer
+-	ctx             context.Context
+-	cancel          context.CancelFunc
+-	schedulerCancel context.CancelFunc
+-	serverAddr      string
+-	connected       bool
+-	streamMu        stdsync.Mutex
+-	metadataMu      stdsync.Mutex
+-	mergedMetadata  Metadata
+-	pendingMetadata []*protocol.MetadataState
+-	clockNow        func() int64
++	config             ReceiverConfig
++	client             *protocol.Client
++	clockSync          *sync.ClockSync
++	scheduler          *Scheduler
++	decoder            decode.Decoder
++	format             audio.Format
++	output             chan audio.Buffer
++	ctx                context.Context
++	cancel             context.CancelFunc
++	schedulerCancel    context.CancelFunc
++	serverAddr         string
++	lifecycleMu        stdsync.Mutex // Serializes connection startup with shutdown.
++	closeOnce          stdsync.Once
++	pipelineWG         stdsync.WaitGroup // Scheduler and output-channel owners.
++	initialStreamReady chan struct{}     // Audio stays in the bounded protocol queue until output/decoder setup completes.
++	streamMu           stdsync.Mutex
++	metadataMu         stdsync.Mutex
++	mergedMetadata     Metadata
++	pendingMetadata    []*protocol.MetadataState
++	clockNow           func() int64
+ }
+ 
+ func NewReceiver(config ReceiverConfig) (*Receiver, error) {
+@@ -107,12 +116,13 @@ func NewReceiver(config ReceiverConfig) (*Receiver, error) {
+ 	clockSync := sync.NewClockSync()
+ 
+ 	r := &Receiver{
+-		config:     config,
+-		clockSync:  clockSync,
+-		output:     make(chan audio.Buffer, 10),
+-		ctx:        ctx,
+-		cancel:     cancel,
+-		serverAddr: config.ServerAddr,
++		config:             config,
++		clockSync:          clockSync,
++		output:             make(chan audio.Buffer, 10),
++		ctx:                ctx,
++		cancel:             cancel,
++		serverAddr:         config.ServerAddr,
++		initialStreamReady: make(chan struct{}),
+ 	}
+ 	r.clockNow = r.clockSync.ServerMicrosNow
+ 
+@@ -168,7 +178,15 @@ func (r *Receiver) Stats() ReceiverStats {
+ // Connect establishes a connection to the server, performs initial clock sync,
+ // and starts background goroutines for connection watching and clock sync.
+ func (r *Receiver) Connect() error {
+-	if r.config.ClientID == "" {
++	r.lifecycleMu.Lock()
++	defer r.lifecycleMu.Unlock()
++	if r.ctx.Err() != nil {
++		return fmt.Errorf("receiver is closed")
++	}
++	if r.client != nil {
++		return fmt.Errorf("receiver has already attempted a connection")
++	}
++	if r.config.ClientID == "" && r.config.Security == nil {
+ 		return fmt.Errorf("ReceiverConfig.ClientID is required (resolve via sendspin.ResolveClientID)")
+ 	}
+ 
+@@ -176,10 +194,14 @@ func (r *Receiver) Connect() error {
+ 	logAdvertisedFormats(supportedFormats, r.config.MaxSampleRate, r.config.MaxBitDepth)
+ 
+ 	clientConfig := protocol.Config{
+-		ServerAddr: r.serverAddr,
+-		ClientID:   r.config.ClientID,
+-		Name:       r.config.PlayerName,
+-		Version:    1,
++		Security:           r.config.Security,
++		StaticDelayMs:      r.config.StaticDelayMs,
++		RequiredLeadTimeMs: r.config.BufferMs,
++		MinBufferMs:        r.config.BufferMs,
++		ServerAddr:         r.serverAddr,
++		ClientID:           r.config.ClientID,
++		Name:               r.config.PlayerName,
++		Version:            1,
+ 		DeviceInfo: protocol.DeviceInfo{
+ 			ProductName:     r.config.DeviceInfo.ProductName,
+ 			Manufacturer:    r.config.DeviceInfo.Manufacturer,
+@@ -190,11 +212,12 @@ func (r *Receiver) Connect() error {
+ 			BufferCapacity:    r.config.BufferCapacity,
+ 			SupportedCommands: []string{"volume", "mute"},
+ 		},
+-		ArtworkV1Support: &protocol.ArtworkV1Support{
+-			Channels: []protocol.ArtworkChannel{
+-				{Source: "album", Format: "jpeg", MediaWidth: 600, MediaHeight: 600},
+-			},
+-		},
++		InitialPlayerState:         r.config.InitialPlayerState,
++		InitialPlayerStateProvider: r.config.InitialPlayerStateProvider,
++		// Artwork is intentionally not advertised: protocol.Client can route
++		// artwork chunks, but Receiver has no consumer or callback for them.
++		// Advertising the role would fill ArtworkChunks after ten images and
++		// block the shared WebSocket read loop, including time-sync responses.
+ 	}
+ 
+ 	r.client = protocol.NewClient(clientConfig)
+@@ -217,7 +240,6 @@ func (r *Receiver) Connect() error {
+ 	}
+ 
+ 	log.Printf("Connected to server: %s", r.serverAddr)
+-	r.connected = true
+ 
+ 	if err := r.performInitialSync(); err != nil {
+ 		log.Printf("Initial clock sync failed: %v", err)
+@@ -284,17 +306,26 @@ func (r *Receiver) handleStreamStart() {
+ 			newCtx, newCancel := context.WithCancel(r.ctx)
+ 			newScheduler := NewScheduler(r.clockSync, r.config.BufferMs, r.config.StaticDelayMs)
+ 
+-			// Swap the stream-scoped state under the lock, capturing the
+-			// previous scheduler/cancel so we can tear them down after
+-			// releasing it (Stop/cancel must not run under streamMu).
++			// Serialize decoder replacement/close with active Decode calls.
++			// Scheduler Stop and context cancellation are non-blocking.
+ 			r.streamMu.Lock()
++			if r.ctx.Err() != nil {
++				r.streamMu.Unlock()
++				newCancel()
++				newScheduler.Stop()
++				decoder.Close()
++				return
++			}
+ 			oldScheduler := r.scheduler
+ 			oldCancel := r.schedulerCancel
++			oldDecoder := r.decoder
+ 			r.decoder = decoder
+ 			r.format = format
+ 			r.schedulerCancel = newCancel
+ 			r.scheduler = newScheduler
+-			r.streamMu.Unlock()
++			// Register output owners before releasing streamMu, which also
++			// guards shutdown's cancellation check and Wait boundary.
++			r.pipelineWG.Add(2)
+ 
+ 			if oldCancel != nil {
+ 				oldCancel()
+@@ -302,9 +333,18 @@ func (r *Receiver) handleStreamStart() {
+ 			if oldScheduler != nil {
+ 				oldScheduler.Stop()
+ 			}
++			if oldDecoder != nil {
++				oldDecoder.Close()
++			}
++			r.streamMu.Unlock()
+ 
+-			go newScheduler.Run()
+-			go r.pumpSchedulerOutput(newCtx, newScheduler)
++			go func() { defer r.pipelineWG.Done(); newScheduler.Run() }()
++			go func() { defer r.pipelineWG.Done(); r.pumpSchedulerOutput(newCtx, newScheduler) }()
++			select {
++			case <-r.initialStreamReady:
++			default:
++				close(r.initialStreamReady)
++			}
+ 
+ 		case <-r.ctx.Done():
+ 			return
+@@ -326,6 +366,16 @@ func (r *Receiver) defaultDecoder(format audio.Format) (decode.Decoder, error) {
+ }
+ 
+ func (r *Receiver) handleAudioChunks() {
++	// Stream/control and audio arrive on separate channels. Do not consume
++	// (and discard) the first burst while OnStreamStart is opening output or
++	// before the stream goroutine has installed the decoder and scheduler.
++	// Keeping data in AudioChunks preserves its existing capacity/backpressure
++	// instead of adding an unbounded pre-stream queue.
++	select {
++	case <-r.initialStreamReady:
++	case <-r.ctx.Done():
++		return
++	}
+ 	for {
+ 		select {
+ 		case chunk := <-r.client.AudioChunks:
+@@ -333,13 +383,13 @@ func (r *Receiver) handleAudioChunks() {
+ 			decoder := r.decoder
+ 			scheduler := r.scheduler
+ 			format := r.format
+-			r.streamMu.Unlock()
+-
+ 			if decoder == nil || scheduler == nil {
++				r.streamMu.Unlock()
+ 				continue
+ 			}
+ 
+ 			pcm, err := decoder.Decode(chunk.Data)
++			r.streamMu.Unlock()
+ 			if err != nil {
+ 				r.notifyError(fmt.Errorf("decode error: %w", err))
+ 				continue
+@@ -602,9 +652,11 @@ func (r *Receiver) watchConnection() {
+ 	select {
+ 	case <-r.client.Done():
+ 		log.Printf("Server connection lost, shutting down receiver")
+-		r.connected = false
+-		r.notifyError(fmt.Errorf("server connection lost"))
+ 		r.cancel()
++		// Close joins the pipeline; run it outside this watcher and user
++		// error callbacks so neither can prevent resource retirement.
++		go r.Close()
++		r.notifyError(fmt.Errorf("server connection lost"))
+ 	case <-r.ctx.Done():
+ 		return
+ 	}
+@@ -763,32 +815,42 @@ func (r *Receiver) notifyError(err error) {
+ }
+ 
+ func (r *Receiver) Close() error {
+-	if r.client != nil {
+-		r.client.SendGoodbye("shutdown")
+-	}
+-
++	// Cancellation precedes the lifecycle lock so an initial sync can exit.
+ 	r.cancel()
+-
+-	if r.client != nil {
+-		r.client.Close()
+-	}
+-
+-	r.streamMu.Lock()
+-	scheduler := r.scheduler
+-	decoder := r.decoder
+-	r.streamMu.Unlock()
+-
+-	if scheduler != nil {
+-		scheduler.Stop()
+-	}
+-
+-	if decoder != nil {
+-		if err := decoder.Close(); err != nil {
+-			log.Printf("Receiver: decoder close error: %v", err)
++	r.closeOnce.Do(func() {
++		r.lifecycleMu.Lock()
++		client := r.client
++		r.lifecycleMu.Unlock()
++		if client != nil {
++			client.CloseWithGoodbye("shutdown", receiverGoodbyeTimeout)
+ 		}
+-	}
+ 
+-	close(r.output)
++		r.streamMu.Lock()
++		decoder := r.decoder
++		r.decoder = nil
++		if r.schedulerCancel != nil {
++			r.schedulerCancel()
++		}
++		if r.scheduler != nil {
++			r.scheduler.Stop()
++		}
++		r.streamMu.Unlock()
++
++		// streamMu joins active decoding and prevents later installation. Only
++		// scheduler/output owners are joined here; callbacks can call Close
++		// themselves or stall without owning the channel being closed.
++		r.pipelineWG.Wait()
++		r.streamMu.Lock()
++		r.scheduler = nil
++		r.schedulerCancel = nil
++		r.streamMu.Unlock()
++		if decoder != nil {
++			if err := decoder.Close(); err != nil {
++				log.Printf("Receiver: decoder close error: %v", err)
++			}
++		}
++		close(r.output)
++	})
+ 
+ 	return nil
+ }
+diff --git a/pkg/sendspin/receiver_hello_integration_test.go b/pkg/sendspin/receiver_hello_integration_test.go
+index 42539ee..6005477 100644
+--- a/pkg/sendspin/receiver_hello_integration_test.go
++++ b/pkg/sendspin/receiver_hello_integration_test.go
+@@ -9,13 +9,12 @@ import (
+ 	"time"
+ )
+ 
+-// TestReceiver_DoesNotAdvertiseVisualizer connects a real Receiver to a real
+-// Server and asserts the advertised role list excludes visualizer@v1. The
+-// receiver implements no visualizer behavior, and advertising a stale
+-// visualizer support struct breaks the handshake against spec-current servers
+-// (e.g. Music Assistant 2.9.0's aiosendspin requires fields the Go struct does
+-// not send, so the whole client/hello fails to parse). See issue #136.
+-func TestReceiver_DoesNotAdvertiseVisualizer(t *testing.T) {
++// TestReceiver_DoesNotAdvertiseUnconsumedRoles connects a real Receiver to a
++// real Server and asserts the advertised role list excludes roles for which the
++// receiver has no consumer. Visualizer support breaks the handshake against
++// spec-current servers, while artwork eventually fills the protocol channel
++// and blocks the WebSocket read loop across track changes.
++func TestReceiver_DoesNotAdvertiseUnconsumedRoles(t *testing.T) {
+ 	server, err := NewServer(ServerConfig{
+ 		Port:   0,
+ 		Name:   "Hello Roles Test Server",
+@@ -80,6 +79,11 @@ func TestReceiver_DoesNotAdvertiseVisualizer(t *testing.T) {
+ 				"(no visualizer support is implemented and it breaks the MA 2.9.0 handshake). roles=%v",
+ 				role, roles)
+ 		}
++		if role == "artwork@v1" || strings.HasPrefix(role, "artwork@") {
++			t.Errorf("receiver advertised %q; the artwork role must not be advertised "+
++				"because Receiver never consumes Client.ArtworkChunks and the channel blocks after 10 images. roles=%v",
++				role, roles)
++		}
+ 	}
+ 	if !hasPlayer {
+ 		t.Errorf("receiver did not advertise the player role; got roles=%v", roles)
+diff --git a/pkg/sendspin/server.go b/pkg/sendspin/server.go
+index 390695e..b24f6dd 100644
+--- a/pkg/sendspin/server.go
++++ b/pkg/sendspin/server.go
+@@ -392,7 +392,7 @@ func (s *Server) handleConnection(conn *websocket.Conn) (retry bool) {
+ 		roles:        hello.SupportedRoles,
+ 		capabilities: hello.PlayerV1Support,
+ 		state:        "synchronized",
+-		volume:       100,
++		volume:       0,
+ 		muted:        false,
+ 		sendChan:     make(chan interface{}, 100),
+ 		done:         make(chan struct{}),
+diff --git a/pkg/sendspin/server_client.go b/pkg/sendspin/server_client.go
+index d3f93a6..b02d6c2 100644
+--- a/pkg/sendspin/server_client.go
++++ b/pkg/sendspin/server_client.go
+@@ -176,7 +176,7 @@ func NewServerClientFromConn(conn *websocket.Conn, id, name string, roles []stri
+ 		roles:        roles,
+ 		capabilities: capabilities,
+ 		state:        "synchronized",
+-		volume:       100,
++		volume:       0,
+ 		sendChan:     make(chan interface{}, 100),
+ 		done:         make(chan struct{}),
+ 	}
+diff --git a/pkg/protocol/client_secure.go b/pkg/protocol/client_secure.go
+new file mode 100644
+index 0000000..a582aed
+--- /dev/null
++++ b/pkg/protocol/client_secure.go
+@@ -0,0 +1,405 @@
++// ABOUTME: Adapts the encrypted Sendspin session to the existing player channels.
++// ABOUTME: Keeps secure transport fail-closed and enforces activity and role admission.
++package protocol
++
++import (
++	"encoding/json"
++	"fmt"
++	"strings"
++	"time"
++
++	"github.com/Sendspin/sendspin-go/pkg/protocol/secure"
++	"github.com/Sendspin/sendspin-go/pkg/protocol/session"
++)
++
++type SecureConfig struct{ StateDir string }
++
++func (c *Client) secureHello(trust session.TrustLevel, allow bool) session.ClientHello {
++	h := session.ClientHello{Name: c.config.Name, TrustLevel: trust,
++		SupportedRoles: c.buildSupportedRoles(), UnpairedAccess: session.UnpairedAccess{Enabled: allow}}
++	if c.secureState.PairingEnabled {
++		h.SupportedPairMethods = []session.PairMethodDescriptor{{Method: session.PairMethodPairingPSK}}
++	}
++	// The capability fields have the same wire shape in the legacy and modern
++	// role protocols. Core identity and trust come only from secure state.
++	raw, _ := json.Marshal(c.config.DeviceInfo)
++	h.DeviceInfo = &session.DeviceInfo{}
++	_ = json.Unmarshal(raw, h.DeviceInfo)
++	if containsRole(h.SupportedRoles, "player@v1") {
++		raw, _ = json.Marshal(c.config.PlayerV1Support)
++		h.PlayerSupport = &session.PlayerSupport{}
++		_ = json.Unmarshal(raw, h.PlayerSupport)
++	}
++	if c.config.ArtworkV1Support != nil {
++		raw, _ = json.Marshal(c.config.ArtworkV1Support)
++		h.ArtworkSupport = &session.ArtworkSupport{}
++		_ = json.Unmarshal(raw, h.ArtworkSupport)
++	}
++	if c.config.VisualizerV1Support != nil {
++		raw, _ = json.Marshal(c.config.VisualizerV1Support)
++		h.VisualizerSupport = &session.VisualizerSupport{}
++		_ = json.Unmarshal(raw, h.VisualizerSupport)
++	}
++	return h
++}
++
++func (c *Client) secureHandshake() error {
++	if c.config.Security.StateDir == "" {
++		return fmt.Errorf("security state directory is required")
++	}
++	c.secureStore = securityStore{dir: c.config.Security.StateDir}
++	var id *secure.Identity
++	err := c.secureStore.locked(true, func() error {
++		var err error
++		c.secureState, id, err = c.secureStore.loadOrCreate()
++		return err
++	})
++	if err != nil {
++		return err
++	}
++	conn, si, err := secure.ClientHandshake(c.conn, secure.ClientHandshakeConfig{Identity: id, HandshakeTimeout: 5 * time.Second, SelectPSK: c.selectSecurePSK})
++	if err != nil {
++		return err
++	}
++	c.writeMu.Lock()
++	c.secureConn = conn
++	c.writeMu.Unlock()
++	if err = c.validateSecurePeer(si.ServerID); err != nil {
++		return err
++	}
++	c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
++	trust := session.TrustNone
++	if c.secureCategory == session.PSKLongTerm {
++		trust = session.TrustUser
++	}
++	sess, err := session.EstablishClient(conn, session.ClientConfig{Hello: c.secureHello(trust, *c.secureState.AllowUnpaired), PSKCategory: c.secureCategory})
++	if err != nil {
++		return err
++	}
++	sess, err = c.completeSecurePairing(sess)
++	if err != nil {
++		return err
++	}
++	c.writeMu.Lock()
++	c.secureSession = sess
++	c.writeMu.Unlock()
++	for _, role := range sess.ActiveRoles {
++		if !containsRole(c.buildSupportedRoles(), role) {
++			return fmt.Errorf("server activated an unoffered role")
++		}
++	}
++	c.mu.Lock()
++	c.serverHello = &ServerHello{Name: sess.ServerName, ServerID: si.ServerID}
++	c.rawServerHello, _ = json.Marshal(Message{Type: "server/hello", Payload: session.ServerHello{Name: sess.ServerName}})
++	c.mu.Unlock()
++	c.conn.SetReadDeadline(time.Time{})
++	c.conn.SetWriteDeadline(time.Time{})
++	return c.publishSecurePlayerState()
++}
++
++func (c *Client) publishSecurePlayerState() error {
++	state := PlayerState{State: "synchronized"}
++	if c.config.InitialPlayerStateProvider != nil {
++		state = c.config.InitialPlayerStateProvider()
++	} else if c.config.InitialPlayerState != nil {
++		state = *c.config.InitialPlayerState
++	}
++	return c.SendState(state)
++}
++
++// completeSecurePairing is used both at initial connection and during runtime
++// re-handshake. Its caller excludes application writes while finalization and
++// the long-term re-handshake own the encrypted control stream.
++func (c *Client) completeSecurePairing(sess *session.ClientSession) (*session.ClientSession, error) {
++	if !hasActivity(sess.Activate, session.ActivityPairing) {
++		return sess, nil
++	}
++	newPSK, err := secure.NewPSK()
++	if err != nil {
++		return nil, err
++	}
++	resultingHello := c.secureHello(session.TrustUser, *c.secureState.AllowUnpaired)
++	resultingHello.SupportedPairMethods = nil
++	sess, err = sess.CompletePairingPSKClient(newPSK, c.persistSecurePairing, resultingHello)
++	if err != nil {
++		return nil, err
++	}
++	c.secureCategory = session.PSKLongTerm
++	c.secureMatchedPSK = newPSK.ID()
++	return sess, nil
++}
++
++func hasActivity(act session.ServerActivate, want session.Activity) bool {
++	for _, a := range act.Activities {
++		if a == want {
++			return true
++		}
++	}
++	return false
++}
++
++func (c *Client) selectSecurePSK(pskID string) (secure.PSK, bool) {
++	for _, r := range c.secureState.Records {
++		p, _ := secure.ParsePSK(r.PSK)
++		if p.ID() == pskID {
++			c.secureCategory = session.PSKLongTerm
++			c.secureMatchedPSK = pskID
++			return p, true
++		}
++	}
++	if c.secureState.PairingEnabled {
++		p, _ := secure.ParsePSK(c.secureState.PairingPSK)
++		if p.ID() == pskID {
++			c.secureCategory = session.PSKPairing
++			c.secureMatchedPSK = pskID
++			return p, true
++		}
++	}
++	p := secure.SentinelPSK()
++	if p.ID() == pskID {
++		c.secureCategory = session.PSKSentinel
++		c.secureMatchedPSK = pskID
++		return p, true
++	}
++	return secure.PSK{}, false
++}
++
++func (c *Client) validateSecurePeer(peerID string) error {
++	for _, r := range c.secureState.Records {
++		p, _ := secure.ParsePSK(r.PSK)
++		if p.ID() == c.secureMatchedPSK && r.ServerID != "" && r.ServerID != peerID {
++			return fmt.Errorf("paired server identity mismatch")
++		}
++		if r.ServerID == peerID && p.ID() != c.secureMatchedPSK {
++			return fmt.Errorf("paired server attempted credential downgrade")
++		}
++	}
++	if c.secureCategory == session.PSKLongTerm {
++		return c.secureStore.update(func(state *securityState) error {
++			for i, r := range state.Records {
++				p, _ := secure.ParsePSK(r.PSK)
++				if p.ID() == c.secureMatchedPSK {
++					state.Records[i].Used = true
++				}
++			}
++			return nil
++		})
++	}
++	return nil
++}
++
++func (c *Client) persistSecurePairing(peerID string, p secure.PSK) error {
++	return c.secureStore.update(func(state *securityState) error {
++		pending, _ := secure.ParsePSK(state.PairingPSK)
++		if !state.PairingEnabled || pending.ID() != c.secureMatchedPSK {
++			return fmt.Errorf("pairing token was revoked during the exchange")
++		}
++		for i, r := range state.Records {
++			if r.ServerID == peerID {
++				state.Records = append(state.Records[:i], state.Records[i+1:]...)
++				break
++			}
++		}
++		if len(state.Records) >= securityRecordCapacity {
++			return fmt.Errorf("pairing storage exhausted")
++		}
++		state.Records = append(state.Records, securityRecord{ServerID: peerID, PSK: p.String(), Used: true})
++		state.PairingPSK = ""
++		state.PairingEnabled = false
++		c.secureState = state
++		return nil
++	})
++}
++
++// sendSecureJSON is called with the client write lock held.
++func (c *Client) sendSecureJSON(msg Message) error {
++	if msg.Type == "client/state" {
++		if !containsRole(c.secureSession.ActiveRoles, "player@v1") {
++			return nil
++		}
++		state, ok := msg.Payload.(ClientStateMessage)
++		if !ok || state.Player == nil {
++			return fmt.Errorf("invalid player state")
++		}
++		p := state.Player
++		msg.Payload = map[string]any{"available": p.State != "external_source", "player": map[string]any{
++			"volume": p.Volume, "muted": p.Muted, "static_delay_ms": c.config.StaticDelayMs,
++			"required_lead_time_ms": c.config.RequiredLeadTimeMs, "min_buffer_ms": c.config.MinBufferMs,
++		}}
++	}
++	return c.secureConn.WriteJSON(msg)
++}
++
++func (c *Client) securePlaybackRole(role string) bool {
++	for _, a := range c.secureSession.Activate.Activities {
++		if a == session.ActivityPlayback {
++			return containsRole(c.secureSession.ActiveRoles, role)
++		}
++	}
++	return false
++}
++
++func (c *Client) readSecureMessages() {
++	for {
++		mt, data, err := c.secureConn.ReadMessage()
++		if err != nil {
++			return
++		}
++		if mt != secure.MsgTypeJSON {
++			role := ""
++			if mt == AudioChunkMessageType {
++				role = "player@v1"
++			} else if mt >= ArtworkChannel0MessageType && mt <= ArtworkChannel3MessageType {
++				role = "artwork@v1"
++			}
++			if role != "" && c.securePlaybackRole(role) {
++				c.handleBinaryMessage(append([]byte{mt}, data...))
++			}
++			continue
++		}
++		var env session.Envelope
++		if json.Unmarshal(data, &env) != nil {
++			return
++		}
++		if env.Type == "server/activate" {
++			var act session.ServerActivate
++			if json.Unmarshal(env.Payload, &act) != nil {
++				return
++			}
++			v := session.JudgeActivate(c.secureCategory, act, session.ClientAdmissionState{UnpairedAccessEnabled: *c.secureState.AllowUnpaired, ActiveRolesInEffect: c.secureSession.ActiveRoles})
++			if !v.OK {
++				_ = c.SendGoodbye(string(v.Goodbye))
++				return
++			}
++			if act.ActiveRoles != nil {
++				for _, role := range *act.ActiveRoles {
++					if !containsRole(c.buildSupportedRoles(), role) {
++						_ = c.SendGoodbye("unauthorized")
++						return
++					}
++				}
++			}
++			c.writeMu.Lock()
++			c.secureSession.Activate = act
++			if act.ActiveRoles != nil {
++				c.secureSession.ActiveRoles = *act.ActiveRoles
++			}
++			c.writeMu.Unlock()
++			// Explicit role activation resets the peer's initial-state gate.
++			// Activity-only updates retain roles and must not emit redundant
++			// state that could race with the peer quiescing them for pairing.
++			if act.ActiveRoles != nil && c.publishSecurePlayerState() != nil {
++				return
++			}
++			continue
++		}
++		if env.Type == "noise/handshake" {
++			if err := c.secureRehandshake(data); err != nil {
++				return
++			}
++			if c.publishSecurePlayerState() != nil {
++				return
++			}
++			continue
++		}
++		if env.Type == "server/unpair" {
++			if c.secureCategory == session.PSKLongTerm {
++				if err := c.secureStore.update(func(state *securityState) error {
++					for i, r := range state.Records {
++						p, _ := secure.ParsePSK(r.PSK)
++						if p.ID() == c.secureMatchedPSK && r.ServerID != "" {
++							state.Records = append(state.Records[:i], state.Records[i+1:]...)
++							break
++						}
++					}
++					return nil
++				}); err != nil {
++					return
++				}
++				_ = c.SendGoodbye("unpaired")
++				return
++			}
++			continue
++		}
++		if strings.HasPrefix(env.Type, "management/") {
++			if !c.manageSecure(env) {
++				return
++			}
++			continue
++		}
++		switch env.Type {
++		case "server/goodbye":
++			return
++		case "stream/start", "stream/clear", "stream/end", "server/command":
++			if !c.securePlaybackRole("player@v1") {
++				continue
++			}
++		case "server/state":
++			// Mixed envelopes must not admit an inactive role's section merely
++			// because another role is active. Keep raw fields so metadata's
++			// explicit nulls and omitted keys retain their distinct meanings.
++			var payload map[string]json.RawMessage
++			if json.Unmarshal(env.Payload, &payload) != nil {
++				return
++			}
++			if !c.securePlaybackRole("metadata@v1") {
++				delete(payload, "metadata")
++			}
++			if !c.securePlaybackRole("controller@v1") {
++				delete(payload, "controller")
++			}
++			if len(payload) == 0 {
++				continue
++			}
++			env.Payload, _ = json.Marshal(payload)
++			data, _ = json.Marshal(env)
++		case "group/update":
++			if !c.securePlaybackRole("player@v1") && !c.securePlaybackRole("controller@v1") {
++				continue
++			}
++		}
++		c.handleJSONMessage(data)
++	}
++}
++
++func (c *Client) secureRehandshake(raw []byte) error {
++	// Suppress application writes while swapping Noise sessions. WebSocket
++	// control pings remain independent, as in the legacy transport.
++	c.writeMu.Lock()
++	defer c.writeMu.Unlock()
++	if err := c.secureStore.locked(false, func() error {
++		var err error
++		c.secureState, _, err = c.secureStore.read()
++		return err
++	}); err != nil {
++		return err
++	}
++	if err := c.conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
++		return err
++	}
++	if err := c.secureConn.RehandshakeRespond(raw, c.selectSecurePSK); err != nil {
++		return err
++	}
++	if err := c.validateSecurePeer(c.secureConn.PeerID()); err != nil {
++		return err
++	}
++	trust := session.TrustNone
++	if c.secureCategory == session.PSKLongTerm {
++		trust = session.TrustUser
++	}
++	sess, err := session.EstablishClient(c.secureConn, session.ClientConfig{Hello: c.secureHello(trust, *c.secureState.AllowUnpaired), PSKCategory: c.secureCategory})
++	if err != nil {
++		return err
++	}
++	sess, err = c.completeSecurePairing(sess)
++	if err != nil {
++		return err
++	}
++	for _, role := range sess.ActiveRoles {
++		if !containsRole(c.buildSupportedRoles(), role) {
++			return fmt.Errorf("server activated an unoffered role")
++		}
++	}
++	c.secureSession = sess
++	return c.conn.SetReadDeadline(time.Now().Add(pongWait))
++}
+diff --git a/pkg/protocol/client_secure_activation_test.go b/pkg/protocol/client_secure_activation_test.go
+new file mode 100644
+index 0000000..182c000
+--- /dev/null
++++ b/pkg/protocol/client_secure_activation_test.go
+@@ -0,0 +1,222 @@
++// ABOUTME: Regresses lifecycle transitions on established encrypted player sessions.
++// ABOUTME: Requires current state publication before a newly activated peer sends PCM.
++package protocol
++
++import (
++	"bytes"
++	"encoding/binary"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/Sendspin/sendspin-go/pkg/protocol/secure"
++	"github.com/Sendspin/sendspin-go/pkg/protocol/session"
++	"github.com/gorilla/websocket"
++)
++
++func TestSecureActivationPublishesFreshPlayerStateBeforePCM(t *testing.T) {
++	id, err := secure.GenerateIdentity()
++	if err != nil {
++		t.Fatal(err)
++	}
++	activate := make(chan struct{})
++	result := make(chan error, 1)
++	up := websocket.Upgrader{}
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		ws, err := up.Upgrade(w, r, nil)
++		if err != nil {
++			result <- err
++			return
++		}
++		defer ws.Close()
++		conn, _, err := secure.ServerHandshake(ws, secure.ServerHandshakeConfig{Identity: id, HandshakeTimeout: time.Second})
++		if err != nil {
++			result <- err
++			return
++		}
++		sess, err := session.EstablishServer(conn, session.ServerConfig{ServerName: "activation-peer", InitialActivities: []session.Activity{}, ChooseActiveRoles: func(session.ClientHello) []string { return []string{} }})
++		if err != nil {
++			result <- err
++			return
++		}
++		select {
++		case <-activate:
++		case <-time.After(2 * time.Second):
++			result <- fmt.Errorf("client never became idle")
++			return
++		}
++		roles := []string{"player@v1"}
++		if err = sess.Reactivate([]session.Activity{session.ActivityPlayback}, &roles); err != nil {
++			result <- err
++			return
++		}
++		ws.SetReadDeadline(time.Now().Add(time.Second))
++		_, raw, err := conn.ReadMessage()
++		if err != nil {
++			result <- fmt.Errorf("new player activation did not publish client/state: %w", err)
++			return
++		}
++		var state struct {
++			Type    string `json:"type"`
++			Payload struct {
++				Available bool `json:"available"`
++				Player    struct {
++					Volume int  `json:"volume"`
++					Muted  bool `json:"muted"`
++					Static int  `json:"static_delay_ms"`
++					Lead   int  `json:"required_lead_time_ms"`
++					Buffer int  `json:"min_buffer_ms"`
++				} `json:"player"`
++			} `json:"payload"`
++		}
++		if err = json.Unmarshal(raw, &state); err != nil {
++			result <- err
++			return
++		}
++		if state.Type != "client/state" || !state.Payload.Available || state.Payload.Player.Volume != 26 || state.Payload.Player.Muted || state.Payload.Player.Static != 11 || state.Payload.Player.Lead != 120 || state.Payload.Player.Buffer != 120 {
++			result <- fmt.Errorf("stale or incomplete post-activation state: %s", raw)
++			return
++		}
++		pcm := make([]byte, 12)
++		binary.BigEndian.PutUint64(pcm, 111)
++		copy(pcm[8:], []byte{1, 2, 3, 4})
++		result <- conn.WriteMessage(AudioChunkMessageType, pcm)
++		ws.ReadMessage()
++	}))
++	defer srv.Close()
++	cfg := secureTestConfig(filepath.Join(t.TempDir(), "private"), strings.TrimPrefix(srv.URL, "http://"))
++	cfg.StaticDelayMs = 11
++	cfg.RequiredLeadTimeMs = 120
++	cfg.MinBufferMs = 120
++	var stateMu sync.Mutex
++	state := PlayerState{State: "synchronized", Volume: 17, Muted: true}
++	cfg.InitialPlayerStateProvider = func() PlayerState { stateMu.Lock(); defer stateMu.Unlock(); return state }
++	c := NewClient(cfg)
++	defer c.Close()
++	if err = c.Connect(); err != nil {
++		t.Fatal(err)
++	}
++	stateMu.Lock()
++	state.Volume = 26
++	state.Muted = false
++	stateMu.Unlock()
++	close(activate)
++	if err = <-result; err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case chunk := <-c.AudioChunks:
++		if chunk.Timestamp != 111 || !bytes.Equal(chunk.Data, []byte{1, 2, 3, 4}) {
++			t.Fatalf("wrong activated PCM: %+v", chunk)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("no PCM after activation state")
++	}
++}
++
++func TestSecureRuntimeTokenPairingFinalizesAndPublishesState(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "private")
++	token, err := SecurityCommand(dir, "pairing-token")
++	if err != nil {
++		t.Fatal(err)
++	}
++	clientID, tokenBytes := decodeTestToken(t, token)
++	var pairingPSK secure.PSK
++	copy(pairingPSK[:], tokenBytes)
++	id, err := secure.GenerateIdentity()
++	if err != nil {
++		t.Fatal(err)
++	}
++	start := make(chan struct{})
++	result := make(chan error, 1)
++	up := websocket.Upgrader{}
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		ws, err := up.Upgrade(w, r, nil)
++		if err != nil {
++			result <- err
++			return
++		}
++		defer ws.Close()
++		conn, _, err := secure.ServerHandshake(ws, secure.ServerHandshakeConfig{Identity: id, HandshakeTimeout: time.Second})
++		if err != nil {
++			result <- err
++			return
++		}
++		_, err = session.EstablishServer(conn, session.ServerConfig{ServerName: "runtime-pair-peer", InitialActivities: []session.Activity{}, ChooseActiveRoles: func(session.ClientHello) []string { return []string{} }})
++		if err != nil {
++			result <- err
++			return
++		}
++		select {
++		case <-start:
++		case <-time.After(2 * time.Second):
++			result <- fmt.Errorf("initial connect did not complete")
++			return
++		}
++		ws.SetReadDeadline(time.Now().Add(2 * time.Second))
++		if err = conn.RehandshakeInitiate(pairingPSK); err != nil {
++			result <- err
++			return
++		}
++		s, err := session.EstablishServer(conn, session.ServerConfig{ServerName: "runtime-pair-peer", PSKCategory: session.PSKPairing, InitialActivities: []session.Activity{session.ActivityPairing}, SelectedPairMethod: session.PairMethodPairingPSK})
++		if err != nil {
++			result <- err
++			return
++		}
++		var persisted secure.PSK
++		s, err = s.CompletePairingPSK(func(peerID string, p secure.PSK) error {
++			if peerID != clientID {
++				return fmt.Errorf("pairing changed identity")
++			}
++			persisted = p
++			return nil
++		}, session.ServerConfig{ServerName: "runtime-pair-peer", InitialActivities: []session.Activity{session.ActivityPlayback}})
++		if err != nil {
++			result <- fmt.Errorf("runtime token pairing did not finalize: %w", err)
++			return
++		}
++		if persisted.ID() == pairingPSK.ID() || s.Hello.TrustLevel != session.TrustUser {
++			result <- fmt.Errorf("no long-term trust established")
++			return
++		}
++		_, raw, err := conn.ReadMessage()
++		if err == nil && !bytes.Contains(raw, []byte(`"type":"client/state"`)) {
++			err = fmt.Errorf("missing paired initial state: %s", raw)
++		}
++		result <- err
++		ws.ReadMessage()
++	}))
++	defer srv.Close()
++	c := NewClient(secureTestConfig(dir, strings.TrimPrefix(srv.URL, "http://")))
++	defer c.Close()
++	if err = c.Connect(); err != nil {
++		t.Fatal(err)
++	}
++	close(start)
++	if err = <-result; err != nil {
++		t.Fatal(err)
++	}
++	status, err := SecurityCommand(dir, "status")
++	if err != nil || !strings.Contains(status, "paired=yes\n") || !strings.Contains(status, "client_id="+clientID+"\n") {
++		t.Fatalf("runtime pairing was not durable: %q %v", status, err)
++	}
++	store := securityStore{dir: dir}
++	if err = store.locked(false, func() error {
++		state, _, err := store.read()
++		if err != nil {
++			return err
++		}
++		if state.PairingEnabled || state.PairingPSK != "" {
++			return fmt.Errorf("pairing token not consumed")
++		}
++		return nil
++	}); err != nil {
++		t.Fatal(err)
++	}
++}
+diff --git a/pkg/protocol/client_secure_integration_test.go b/pkg/protocol/client_secure_integration_test.go
+new file mode 100644
+index 0000000..d35fa06
+--- /dev/null
++++ b/pkg/protocol/client_secure_integration_test.go
+@@ -0,0 +1,278 @@
++// ABOUTME: Exercises the production player adapter against a real Noise websocket.
++// ABOUTME: Checks encrypted state, timestamped PCM, and plaintext rejection.
++package protocol
++
++import (
++	"bytes"
++	"encoding/binary"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/Sendspin/sendspin-go/pkg/protocol/secure"
++	"github.com/Sendspin/sendspin-go/pkg/protocol/session"
++	"github.com/gorilla/websocket"
++)
++
++func secureTestConfig(dir, addr string) Config {
++	return Config{Security: &SecureConfig{StateDir: dir}, ServerAddr: addr, Name: "secure-test", PlayerV1Support: PlayerV1Support{
++		SupportedFormats: []AudioFormat{{Codec: "pcm", Channels: 2, SampleRate: 48000, BitDepth: 16}},
++		BufferCapacity:   1048576, SupportedCommands: []string{"volume", "mute"},
++	}, InitialPlayerState: &PlayerState{State: "synchronized", Volume: 17, Muted: true}}
++}
++
++func TestSecureEncryptedStateAndPCM(t *testing.T) {
++	id, _ := secure.GenerateIdentity()
++	result := make(chan error, 1)
++	up := websocket.Upgrader{}
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		ws, err := up.Upgrade(w, r, nil)
++		if err != nil {
++			result <- err
++			return
++		}
++		defer ws.Close()
++		conn, _, err := secure.ServerHandshake(ws, secure.ServerHandshakeConfig{Identity: id, HandshakeTimeout: time.Second})
++		if err != nil {
++			result <- err
++			return
++		}
++		_, err = session.EstablishServer(conn, session.ServerConfig{ServerName: "Noise", InitialActivities: []session.Activity{session.ActivityPlayback}})
++		if err != nil {
++			result <- err
++			return
++		}
++		ws.SetReadDeadline(time.Now().Add(2 * time.Second))
++		mt, raw, err := conn.ReadMessage()
++		if err != nil {
++			result <- err
++			return
++		}
++		var state struct {
++			Type    string `json:"type"`
++			Payload struct {
++				Available bool `json:"available"`
++				Player    struct {
++					Volume int  `json:"volume"`
++					Muted  bool `json:"muted"`
++					Static *int `json:"static_delay_ms"`
++					Lead   *int `json:"required_lead_time_ms"`
++					Buffer *int `json:"min_buffer_ms"`
++				} `json:"player"`
++			} `json:"payload"`
++		}
++		if err = json.Unmarshal(raw, &state); err != nil {
++			result <- err
++			return
++		}
++		if mt != secure.MsgTypeJSON || state.Type != "client/state" || !state.Payload.Available || state.Payload.Player.Volume != 17 || !state.Payload.Player.Muted || state.Payload.Player.Static == nil || state.Payload.Player.Lead == nil || state.Payload.Player.Buffer == nil {
++			result <- fmt.Errorf("incomplete modern state: %s", raw)
++			return
++		}
++		pcm := make([]byte, 12)
++		binary.BigEndian.PutUint64(pcm, 123456789)
++		copy(pcm[8:], []byte{1, 2, 3, 4})
++		result <- conn.WriteMessage(AudioChunkMessageType, pcm)
++		ws.ReadMessage()
++	}))
++	defer srv.Close()
++	c := NewClient(secureTestConfig(filepath.Join(t.TempDir(), "private"), strings.TrimPrefix(srv.URL, "http://")))
++	defer c.Close()
++	if err := c.Connect(); err != nil {
++		t.Fatalf("encrypted connect: %v; server: %v", err, <-result)
++	}
++	select {
++	case chunk := <-c.AudioChunks:
++		if chunk.Timestamp != 123456789 || !bytes.Equal(chunk.Data, []byte{1, 2, 3, 4}) {
++			t.Fatalf("wrong PCM: %+v", chunk)
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatal("no decrypted PCM")
++	}
++	if err := <-result; err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestSecureDoesNotFallbackToPlaintext(t *testing.T) {
++	up := websocket.Upgrader{}
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		ws, err := up.Upgrade(w, r, nil)
++		if err != nil {
++			return
++		}
++		defer ws.Close()
++		ws.ReadMessage()
++		ws.WriteJSON(Message{Type: "server/hello", Payload: ServerHello{Name: "legacy"}})
++	}))
++	defer srv.Close()
++	c := NewClient(secureTestConfig(filepath.Join(t.TempDir(), "private"), strings.TrimPrefix(srv.URL, "http://")))
++	defer c.Close()
++	if err := c.Connect(); err == nil {
++		t.Fatal("secure mode accepted plaintext server")
++	}
++}
++
++func TestSecureCurrentPeerPairingActivation(t *testing.T) {
++	msg, err := session.Parse([]byte(`{"type":"server/activate","payload":{"activities":["pairing"],"active_roles":[],"pairing":{"method":"pairing_psk"}}}`))
++	if err != nil {
++		t.Fatal(err)
++	}
++	act := msg.(*session.ServerActivate)
++	v := session.JudgeActivate(session.PSKPairing, *act, session.ClientAdmissionState{OfferedPairMethods: []string{"pairing_psk"}})
++	if !v.OK {
++		t.Fatalf("current peer pairing activation rejected: %+v", v)
++	}
++}
++
++func TestSecureTokenPairingTrustedReconnectAndUnpair(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "private")
++	token, err := SecurityCommand(dir, "pairing-token")
++	if err != nil {
++		t.Fatal(err)
++	}
++	clientID, tokenBytes := decodeTestToken(t, token)
++	var pairing secure.PSK
++	copy(pairing[:], tokenBytes)
++	id, _ := secure.GenerateIdentity()
++	var mu sync.Mutex
++	var longTerm secure.PSK
++	phase := 0
++	results := make(chan error, 8)
++	up := websocket.Upgrader{}
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		ws, err := up.Upgrade(w, r, nil)
++		if err != nil {
++			results <- err
++			return
++		}
++		defer ws.Close()
++		mu.Lock()
++		n := phase
++		phase++
++		psk := longTerm
++		mu.Unlock()
++		cat := session.PSKLongTerm
++		if n == 0 {
++			psk = pairing
++			cat = session.PSKPairing
++		}
++		conn, ci, err := secure.ServerHandshake(ws, secure.ServerHandshakeConfig{Identity: id, HandshakeTimeout: time.Second, SelectPSK: func(string) (secure.PSK, error) { return psk, nil }})
++		if err != nil {
++			results <- err
++			return
++		}
++		if ci.ClientID != clientID {
++			results <- fmt.Errorf("identity changed: %s", ci.ClientID)
++			return
++		}
++		cfg := session.ServerConfig{ServerName: "pair-peer", PSKCategory: cat, InitialActivities: []session.Activity{session.ActivityPlayback, session.ActivityManagement}}
++		if n == 0 {
++			cfg.InitialActivities = []session.Activity{session.ActivityPairing}
++			cfg.SelectedPairMethod = "pairing_psk"
++		}
++		s, err := session.EstablishServer(conn, cfg)
++		if err != nil {
++			results <- err
++			return
++		}
++		if n == 0 {
++			s, err = s.CompletePairingPSK(func(_ string, p secure.PSK) error { mu.Lock(); longTerm = p; mu.Unlock(); return nil }, session.ServerConfig{ServerName: "pair-peer", InitialActivities: []session.Activity{session.ActivityPlayback, session.ActivityManagement}})
++			if err != nil {
++				results <- err
++				return
++			}
++		}
++		if s.Hello.TrustLevel != session.TrustUser {
++			results <- fmt.Errorf("trust did not persist: %s", s.Hello.TrustLevel)
++			return
++		}
++		ws.SetReadDeadline(time.Now().Add(2 * time.Second))
++		if _, _, err = conn.ReadMessage(); err != nil {
++			results <- err
++			return
++		}
++		if n == 1 {
++			err = conn.WriteJSON(Message{Type: "server/unpair", Payload: map[string]any{}})
++		}
++		results <- err
++		ws.ReadMessage()
++	}))
++	defer srv.Close()
++	addr := strings.TrimPrefix(srv.URL, "http://")
++	for n := 0; n < 2; n++ {
++		c := NewClient(secureTestConfig(dir, addr))
++		if err := c.Connect(); err != nil {
++			t.Fatalf("phase %d connect: %v; peer: %v", n, err, <-results)
++		}
++		if err := <-results; err != nil {
++			c.Close()
++			t.Fatal(err)
++		}
++		if n == 0 {
++			out, err := SecurityCommand(dir, "status")
++			if err != nil || !strings.Contains(out, "paired=yes\n") {
++				c.Close()
++				t.Fatalf("pairing not durable: %q %v", out, err)
++			}
++		} else {
++			select {
++			case <-c.Done():
++			case <-time.After(2 * time.Second):
++				c.Close()
++				t.Fatal("unpair did not close")
++			}
++			out, err := SecurityCommand(dir, "status")
++			if err != nil || !strings.Contains(out, "paired=no\n") {
++				t.Fatalf("unpair not durable: %q %v", out, err)
++			}
++		}
++		c.Close()
++	}
++}
++
++func TestSecureRequirePairingRejectsSentinelPlayback(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "private")
++	if _, err := SecurityCommand(dir, "require-pairing"); err != nil {
++		t.Fatal(err)
++	}
++	id, _ := secure.GenerateIdentity()
++	up := websocket.Upgrader{}
++	result := make(chan error, 1)
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		ws, err := up.Upgrade(w, r, nil)
++		if err != nil {
++			return
++		}
++		defer ws.Close()
++		conn, _, err := secure.ServerHandshake(ws, secure.ServerHandshakeConfig{Identity: id, HandshakeTimeout: time.Second})
++		if err != nil {
++			result <- err
++			return
++		}
++		conn.WriteJSON(Message{Type: "server/hello", Payload: session.ServerHello{Name: "untrusted"}})
++		conn.ReadMessage()
++		conn.WriteJSON(Message{Type: "server/activate", Payload: map[string]any{"activities": []string{"playback"}, "active_roles": []string{"player@v1"}}})
++		ws.SetReadDeadline(time.Now().Add(time.Second))
++		_, raw, err := conn.ReadMessage()
++		if err == nil && !bytes.Contains(raw, []byte(`"pairing_required"`)) {
++			err = fmt.Errorf("missing pairing-required goodbye: %s", raw)
++		}
++		result <- err
++	}))
++	defer srv.Close()
++	c := NewClient(secureTestConfig(dir, strings.TrimPrefix(srv.URL, "http://")))
++	defer c.Close()
++	if err := c.Connect(); err == nil {
++		t.Error("require-pairing admitted untrusted playback")
++	}
++	if err := <-result; err != nil {
++		t.Fatal(err)
++	}
++}
+diff --git a/pkg/protocol/client_secure_management.go b/pkg/protocol/client_secure_management.go
+new file mode 100644
+index 0000000..1951f62
+--- /dev/null
++++ b/pkg/protocol/client_secure_management.go
+@@ -0,0 +1,190 @@
++// ABOUTME: Handles authenticated trust-management requests on encrypted sessions.
++// ABOUTME: Applies atomic record/policy changes and never returns stored secrets.
++package protocol
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"io"
++
++	"github.com/Sendspin/sendspin-go/pkg/protocol/secure"
++	"github.com/Sendspin/sendspin-go/pkg/protocol/session"
++)
++
++func decodeManagement(raw []byte, dst any) error {
++	d := json.NewDecoder(bytes.NewReader(raw))
++	d.DisallowUnknownFields()
++	if err := d.Decode(dst); err != nil {
++		return err
++	}
++	if d.Decode(new(any)) != io.EOF {
++		return fmt.Errorf("trailing management data")
++	}
++	return nil
++}
++
++type managementRejection string
++
++func (e managementRejection) Error() string { return string(e) }
++
++// manageSecure returns false when the connection must close after its reply.
++func (c *Client) manageSecure(env session.Envelope) bool {
++	if c.secureCategory != session.PSKLongTerm || !hasActivity(c.secureSession.Activate, session.ActivityManagement) {
++		return c.Send("management/result", map[string]any{"result": "permission_denied"}) == nil
++	}
++	result := "ok"
++	var data any
++	var state *securityState
++	revoke := false
++	readOnly := env.Type == "management/list-records" || env.Type == "management/get-pairing-config"
++	err := c.secureStore.locked(!readOnly, func() error {
++		var err error
++		state, _, err = c.secureStore.read()
++		if err != nil {
++			return err
++		}
++		switch env.Type {
++		case "management/list-records":
++			summaries := []map[string]any{}
++			for _, r := range state.Records {
++				p, _ := secure.ParsePSK(r.PSK)
++				summary := map[string]any{"psk_id": p.ID(), "used": r.Used}
++				if r.ServerID != "" {
++					summary["server_id"] = r.ServerID
++				}
++				summaries = append(summaries, summary)
++			}
++			data = map[string]any{"records": summaries}
++		case "management/get-pairing-config":
++			data = map[string]any{"pairing_psk": map[string]any{"enabled": state.PairingEnabled}, "unpaired_access": map[string]any{"enabled": *state.AllowUnpaired}}
++		case "management/add-record":
++			var req struct {
++				PSK      string `json:"psk"`
++				ServerID string `json:"server_id"`
++			}
++			if decodeManagement(env.Payload, &req) != nil {
++				return managementRejection("invalid")
++			}
++			p, err := canonicalPSK(req.PSK)
++			if err != nil {
++				return managementRejection("invalid")
++			}
++			if req.ServerID != "" {
++				if _, err := secure.ParseID(req.ServerID); err != nil {
++					return managementRejection("invalid")
++				}
++			}
++			for _, r := range state.Records {
++				existing, _ := secure.ParsePSK(r.PSK)
++				if existing.ID() == p.ID() {
++					return managementRejection("already_exists")
++				}
++				if req.ServerID != "" && r.ServerID == req.ServerID {
++					return managementRejection("already_exists")
++				}
++			}
++			if req.PSK == state.PairingPSK {
++				return managementRejection("already_exists")
++			}
++			if len(state.Records) >= securityRecordCapacity {
++				return managementRejection("storage_exhausted")
++			}
++			state.Records = append(state.Records, securityRecord{ServerID: req.ServerID, PSK: req.PSK})
++		case "management/remove-record":
++			var req struct {
++				PSKID string `json:"psk_id"`
++			}
++			if decodeManagement(env.Payload, &req) != nil {
++				return managementRejection("invalid")
++			}
++			found := false
++			for i, r := range state.Records {
++				p, _ := secure.ParsePSK(r.PSK)
++				if p.ID() == req.PSKID {
++					state.Records = append(state.Records[:i], state.Records[i+1:]...)
++					found = true
++					revoke = p.ID() == c.secureMatchedPSK
++					break
++				}
++			}
++			if !found {
++				return managementRejection("not_found")
++			}
++		case "management/set-pairing-config":
++			var req struct {
++				PairingPSK *struct {
++					Enabled *bool   `json:"enabled"`
++					PSK     *string `json:"psk"`
++				} `json:"pairing_psk"`
++				Unpaired *struct {
++					Enabled *bool `json:"enabled"`
++				} `json:"unpaired_access"`
++			}
++			// PIN methods and fallback record_mode are not implemented and are
++			// rejected without applying any part of an unsupported patch.
++			if decodeManagement(env.Payload, &req) != nil {
++				return managementRejection("invalid")
++			}
++			if req.PairingPSK != nil {
++				if req.PairingPSK.PSK != nil {
++					if _, err := canonicalPSK(*req.PairingPSK.PSK); err != nil {
++						return managementRejection("invalid")
++					}
++					for _, r := range state.Records {
++						if r.PSK == *req.PairingPSK.PSK {
++							return managementRejection("invalid")
++						}
++					}
++					state.PairingPSK = *req.PairingPSK.PSK
++				}
++				if req.PairingPSK.Enabled != nil {
++					state.PairingEnabled = *req.PairingPSK.Enabled
++				}
++				if state.PairingEnabled && state.PairingPSK == "" {
++					return managementRejection("invalid")
++				}
++			}
++			if req.Unpaired != nil && req.Unpaired.Enabled != nil {
++				*state.AllowUnpaired = *req.Unpaired.Enabled
++			}
++		default:
++			return managementRejection("invalid")
++		}
++		if readOnly {
++			return nil
++		}
++		return c.secureStore.save(state)
++	})
++	if err != nil {
++		if rejection, ok := err.(managementRejection); ok {
++			result = string(rejection)
++			revoke = false
++		} else {
++			return false
++		}
++	} else {
++		c.secureState = state
++	}
++	reply := map[string]any{"result": result}
++	if data != nil {
++		reply["data"] = data
++	}
++	if state != nil {
++		storage := map[string]any{"free": securityRecordCapacity - len(state.Records)}
++		if readOnly {
++			storage["capacity"] = securityRecordCapacity
++			storage["cost_individual"] = 1
++			storage["cost_shared"] = 1
++		}
++		reply["storage"] = storage
++	}
++	if c.Send("management/result", reply) != nil {
++		return false
++	}
++	if revoke {
++		_ = c.SendGoodbye("unauthorized")
++		return false
++	}
++	return true
++}
+diff --git a/pkg/protocol/client_secure_management_test.go b/pkg/protocol/client_secure_management_test.go
+new file mode 100644
+index 0000000..56a2552
+--- /dev/null
++++ b/pkg/protocol/client_secure_management_test.go
+@@ -0,0 +1,296 @@
++// ABOUTME: Verifies management permission gates and durable mutations over Noise.
++// ABOUTME: Exercises real credential selection, record operations, and trust revocation.
++package protocol
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Sendspin/sendspin-go/pkg/protocol/secure"
++	"github.com/Sendspin/sendspin-go/pkg/protocol/session"
++	"github.com/gorilla/websocket"
++)
++
++func TestSecureManagementPermissionAndDurability(t *testing.T) {
++	for _, trusted := range []bool{false, true} {
++		t.Run(fmt.Sprint(trusted), func(t *testing.T) {
++			dir := filepath.Join(t.TempDir(), "private")
++			if _, err := SecurityCommand(dir, "require-pairing"); err != nil {
++				t.Fatal(err)
++			}
++			id, _ := secure.GenerateIdentity()
++			var psk secure.PSK
++			for i := range psk {
++				psk[i] = byte(i + 1)
++			}
++			cat := session.PSKSentinel
++			activities := []session.Activity{}
++			if trusted {
++				cat = session.PSKLongTerm
++				activities = []session.Activity{session.ActivityManagement}
++				if err := (securityStore{dir: dir}).update(func(s *securityState) error {
++					s.Records = append(s.Records, securityRecord{ServerID: id.ID(), PSK: psk.String()})
++					return nil
++				}); err != nil {
++					t.Fatal(err)
++				}
++			} else {
++				psk = secure.SentinelPSK()
++			}
++			result := make(chan error, 1)
++			up := websocket.Upgrader{}
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				ws, err := up.Upgrade(w, r, nil)
++				if err != nil {
++					return
++				}
++				defer ws.Close()
++				conn, _, err := secure.ServerHandshake(ws, secure.ServerHandshakeConfig{Identity: id, HandshakeTimeout: time.Second, SelectPSK: func(string) (secure.PSK, error) { return psk, nil }})
++				if err != nil {
++					result <- err
++					return
++				}
++				_, err = session.EstablishServer(conn, session.ServerConfig{ServerName: "manager", PSKCategory: cat, InitialActivities: activities, ChooseActiveRoles: func(session.ClientHello) []string { return []string{} }})
++				if err != nil {
++					result <- err
++					return
++				}
++				// Neither active management nor an idle Sentinel session admits
++				// player data without a playback activity and active player role.
++				conn.WriteMessage(AudioChunkMessageType, make([]byte, 12))
++				conn.WriteJSON(Message{Type: "stream/start", Payload: StreamStart{Player: &StreamStartPlayer{Codec: "pcm", SampleRate: 48000, Channels: 2, BitDepth: 16}}})
++				request := func(typ string, payload any, want string) ([]byte, error) {
++					if err := conn.WriteJSON(Message{Type: typ, Payload: payload}); err != nil {
++						return nil, err
++					}
++					ws.SetReadDeadline(time.Now().Add(2 * time.Second))
++					_, raw, err := conn.ReadMessage()
++					if err != nil {
++						return nil, err
++					}
++					var reply struct {
++						Type    string `json:"type"`
++						Payload struct {
++							Result string `json:"result"`
++						} `json:"payload"`
++					}
++					if err = json.Unmarshal(raw, &reply); err != nil {
++						return nil, err
++					}
++					if reply.Type != "management/result" || reply.Payload.Result != want {
++						return nil, fmt.Errorf("%s result want %s: %s", typ, want, raw)
++					}
++					return raw, nil
++				}
++				if !trusted {
++					_, err = request("management/set-pairing-config", map[string]any{"unpaired_access": map[string]any{"enabled": true}}, "permission_denied")
++					result <- err
++					return
++				}
++				raw, err := request("management/list-records", map[string]any{}, "ok")
++				if err == nil && (!bytes.Contains(raw, []byte(psk.ID())) || bytes.Contains(raw, []byte(psk.String()))) {
++					err = fmt.Errorf("unsafe/incomplete record summary: %s", raw)
++				}
++				if err != nil {
++					result <- err
++					return
++				}
++				var added secure.PSK
++				for i := range added {
++					added[i] = 77
++				}
++				addedPeer, _ := secure.GenerateIdentity()
++				cases := []struct {
++					typ     string
++					payload any
++					want    string
++				}{
++					{"management/get-pairing-config", map[string]any{}, "ok"},
++					{"management/add-record", map[string]any{"psk": "bad"}, "invalid"},
++					{"management/add-record", map[string]any{"psk": psk.String()}, "already_exists"},
++					{"management/add-record", map[string]any{"psk": added.String(), "server_id": addedPeer.ID()}, "ok"},
++					{"management/remove-record", map[string]any{"psk_id": added.ID()}, "ok"},
++					{"management/set-pairing-config", map[string]any{"unpaired_access": map[string]any{"enabled": true}}, "ok"},
++					{"management/remove-record", map[string]any{"psk_id": "unknown"}, "not_found"},
++					{"management/remove-record", map[string]any{"psk_id": psk.ID()}, "ok"},
++				}
++				for _, c := range cases {
++					if _, err = request(c.typ, c.payload, c.want); err != nil {
++						result <- err
++						return
++					}
++				}
++				_, raw, err = conn.ReadMessage()
++				if err == nil && !bytes.Contains(raw, []byte(`"unauthorized"`)) {
++					err = fmt.Errorf("no revocation goodbye: %s", raw)
++				}
++				result <- err
++			}))
++			defer srv.Close()
++			c := NewClient(secureTestConfig(dir, strings.TrimPrefix(srv.URL, "http://")))
++			defer c.Close()
++			if err := c.Connect(); err != nil {
++				t.Fatal(err)
++			}
++			if err := <-result; err != nil {
++				t.Fatal(err)
++			}
++			if len(c.AudioChunks) != 0 || len(c.StreamStart) != 0 {
++				t.Fatal("unactivated player data bypassed activity/role gate")
++			}
++			out, err := SecurityCommand(dir, "status")
++			if err != nil {
++				t.Fatal(err)
++			}
++			want := "allow_unpaired=no\n"
++			if trusted {
++				want = "allow_unpaired=yes\n"
++			}
++			if !strings.Contains(out, want) || !strings.Contains(out, "paired=no\n") {
++				t.Fatalf("mutation not durable or permission gate bypassed: %s", out)
++			}
++		})
++	}
++}
++
++func TestSecureInvalidCredentialsAndIdentityDowngrade(t *testing.T) {
++	for _, scenario := range []string{"wrong-psk", "wrong-identity", "sentinel-downgrade"} {
++		t.Run(scenario, func(t *testing.T) {
++			dir := filepath.Join(t.TempDir(), "private")
++			SecurityCommand(dir, "allow-unpaired")
++			id, _ := secure.GenerateIdentity()
++			serverID := id.ID()
++			psk, _ := secure.NewPSK()
++			record := securityRecord{ServerID: serverID, PSK: psk.String()}
++			if err := (securityStore{dir: dir}).update(func(s *securityState) error { s.Records = []securityRecord{record}; return nil }); err != nil {
++				t.Fatal(err)
++			}
++			if scenario == "wrong-psk" {
++				psk, _ = secure.NewPSK()
++			}
++			if scenario == "wrong-identity" {
++				id, _ = secure.GenerateIdentity()
++			}
++			if scenario == "sentinel-downgrade" {
++				psk = secure.SentinelPSK()
++			}
++			up := websocket.Upgrader{}
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				ws, err := up.Upgrade(w, r, nil)
++				if err != nil {
++					return
++				}
++				defer ws.Close()
++				conn, _, err := secure.ServerHandshake(ws, secure.ServerHandshakeConfig{Identity: id, HandshakeTimeout: time.Second, SelectPSK: func(string) (secure.PSK, error) { return psk, nil }})
++				if err != nil {
++					return
++				}
++				ws.SetReadDeadline(time.Now().Add(time.Second))
++				conn.WriteJSON(Message{Type: "server/hello", Payload: session.ServerHello{Name: "impostor"}})
++				conn.ReadMessage()
++			}))
++			defer srv.Close()
++			c := NewClient(secureTestConfig(dir, strings.TrimPrefix(srv.URL, "http://")))
++			defer c.Close()
++			if err := c.Connect(); err == nil {
++				t.Fatal("invalid/downgraded credentials admitted")
++			}
++			out, err := SecurityCommand(dir, "status")
++			if err != nil || !strings.Contains(out, "paired=yes\n") {
++				t.Fatalf("failed auth damaged trust: %q %v", out, err)
++			}
++		})
++	}
++}
++
++func TestSecureInBandRehandshake(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "private")
++	SecurityCommand(dir, "allow-unpaired")
++	id, _ := secure.GenerateIdentity()
++	psk, _ := secure.NewPSK()
++	if err := (securityStore{dir: dir}).update(func(s *securityState) error {
++		s.Records = []securityRecord{{ServerID: id.ID(), PSK: psk.String()}}
++		return nil
++	}); err != nil {
++		t.Fatal(err)
++	}
++	result := make(chan error, 1)
++	up := websocket.Upgrader{}
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		ws, err := up.Upgrade(w, r, nil)
++		if err != nil {
++			return
++		}
++		defer ws.Close()
++		conn, _, err := secure.ServerHandshake(ws, secure.ServerHandshakeConfig{Identity: id, HandshakeTimeout: time.Second, SelectPSK: func(string) (secure.PSK, error) { return psk, nil }})
++		if err != nil {
++			result <- err
++			return
++		}
++		cfg := session.ServerConfig{ServerName: "rekey-peer", PSKCategory: session.PSKLongTerm, InitialActivities: []session.Activity{session.ActivityPlayback}}
++		_, err = session.EstablishServer(conn, cfg)
++		if err != nil {
++			result <- err
++			return
++		}
++		ws.SetReadDeadline(time.Now().Add(2 * time.Second))
++		_, _, err = conn.ReadMessage()
++		if err != nil {
++			result <- err
++			return
++		}
++		if err = conn.RehandshakeInitiate(psk); err != nil {
++			result <- err
++			return
++		}
++		_, err = session.EstablishServer(conn, cfg)
++		if err != nil {
++			result <- err
++			return
++		}
++		_, raw, err := conn.ReadMessage()
++		if err == nil && !bytes.Contains(raw, []byte(`"client/state"`)) {
++			err = fmt.Errorf("no state after rehandshake: %s", raw)
++		}
++		result <- err
++	}))
++	defer srv.Close()
++	c := NewClient(secureTestConfig(dir, strings.TrimPrefix(srv.URL, "http://")))
++	defer c.Close()
++	if err := c.Connect(); err != nil {
++		t.Fatal(err)
++	}
++	if err := <-result; err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestSecureNeverWritesPlaintextBeforeSessionReady(t *testing.T) {
++	up := websocket.Upgrader{}
++	accepted := make(chan *websocket.Conn, 1)
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		ws, err := up.Upgrade(w, r, nil)
++		if err == nil {
++			accepted <- ws
++		}
++	}))
++	defer srv.Close()
++	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	peer := <-accepted
++	defer peer.Close()
++	c := NewClientFromConn(secureTestConfig(filepath.Join(t.TempDir(), "private"), ""), ws)
++	defer c.Close()
++	if err := c.SendState(PlayerState{Volume: 10}); err == nil {
++		t.Fatal("secure mode wrote pre-handshake plaintext state")
++	}
++}
+diff --git a/pkg/protocol/client_secure_role_test.go b/pkg/protocol/client_secure_role_test.go
+new file mode 100644
+index 0000000..7fd355c
+--- /dev/null
++++ b/pkg/protocol/client_secure_role_test.go
+@@ -0,0 +1,70 @@
++// ABOUTME: Regresses per-role admission of mixed encrypted server state.
++// ABOUTME: Retains metadata's wire-level omitted/null distinction while filtering.
++package protocol
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Sendspin/sendspin-go/pkg/protocol/secure"
++	"github.com/Sendspin/sendspin-go/pkg/protocol/session"
++	"github.com/gorilla/websocket"
++)
++
++func TestSecureMixedServerStateFiltersInactiveRole(t *testing.T) {
++	for _, role := range []string{"metadata@v1", "controller@v1"} {
++		t.Run(role, func(t *testing.T) {
++			id, err := secure.GenerateIdentity()
++			if err != nil {
++				t.Fatal(err)
++			}
++			result := make(chan error, 1)
++			up := websocket.Upgrader{}
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				ws, err := up.Upgrade(w, r, nil)
++				if err != nil {
++					result <- err
++					return
++				}
++				defer ws.Close()
++				conn, _, err := secure.ServerHandshake(ws, secure.ServerHandshakeConfig{Identity: id, HandshakeTimeout: time.Second})
++				if err != nil {
++					result <- err
++					return
++				}
++				_, err = session.EstablishServer(conn, session.ServerConfig{ServerName: "role-peer", InitialActivities: []session.Activity{session.ActivityPlayback}, ChooseActiveRoles: func(session.ClientHello) []string { return []string{role} }})
++				if err != nil {
++					result <- err
++					return
++				}
++				result <- conn.WriteMessage(secure.MsgTypeJSON, []byte(`{"type":"server/state","payload":{"metadata":{"timestamp":0,"title":null},"controller":{"repeat":"all","shuffle":true}}}`))
++				ws.ReadMessage()
++			}))
++			defer srv.Close()
++			c := NewClient(secureTestConfig(filepath.Join(t.TempDir(), "private"), strings.TrimPrefix(srv.URL, "http://")))
++			defer c.Close()
++			if err = c.Connect(); err != nil {
++				t.Fatal(err)
++			}
++			if err = <-result; err != nil {
++				t.Fatal(err)
++			}
++			select {
++			case state := <-c.ServerState:
++				if role == "metadata@v1" {
++					if state.Metadata == nil || !state.Metadata.HasField("title") || state.Metadata.Title != nil || state.Metadata.HasField("artist") || state.Controller != nil {
++						t.Fatalf("metadata-only state leaked controller or lost tristate: %+v", state)
++					}
++				} else if state.Metadata != nil || state.Controller == nil || state.Controller.Repeat != "all" || !state.Controller.Shuffle {
++					t.Fatalf("controller-only state leaked metadata/lost controller: %+v", state)
++				}
++			case <-time.After(time.Second):
++				t.Fatal("active role state was dropped")
++			}
++		})
++	}
++}
+diff --git a/pkg/protocol/security_state.go b/pkg/protocol/security_state.go
+new file mode 100644
+index 0000000..ddb6dc6
+--- /dev/null
++++ b/pkg/protocol/security_state.go
+@@ -0,0 +1,330 @@
++// ABOUTME: Durable private player identity, credentials, and local policy controls.
++// ABOUTME: Serializes security commands independently of player YAML and volume state.
++package protocol
++
++import (
++	"bytes"
++	"encoding/base32"
++	"encoding/base64"
++	"encoding/json"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++	"syscall"
++
++	"github.com/Sendspin/sendspin-go/pkg/protocol/secure"
++)
++
++const securityRecordCapacity = 64
++
++type securityRecord struct {
++	ServerID string `json:"server_id,omitempty"`
++	PSK      string `json:"psk"`
++	Used     bool   `json:"used"`
++}
++
++type securityState struct {
++	Version        int              `json:"version"`
++	ClientID       string           `json:"client_id"`
++	AllowUnpaired  *bool            `json:"allow_unpaired"`
++	PairingEnabled bool             `json:"pairing_enabled"`
++	PairingPSK     string           `json:"pairing_psk,omitempty"`
++	Records        []securityRecord `json:"records"`
++}
++
++type securityStore struct{ dir string }
++
++func privateFile(path string) (*os.File, error) {
++	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
++	if err != nil {
++		return nil, err
++	}
++	st, err := f.Stat()
++	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 {
++		f.Close()
++		return nil, fmt.Errorf("security file must be private and regular: %s", path)
++	}
++	return f, nil
++}
++
++func readPrivate(path string) ([]byte, error) {
++	f, err := privateFile(path)
++	if err != nil {
++		return nil, err
++	}
++	defer f.Close()
++	raw, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
++	if len(raw) > 1<<20 {
++		return nil, fmt.Errorf("security file too large")
++	}
++	return raw, err
++}
++
++func (s securityStore) directory(create bool) error {
++	if s.dir == "" {
++		return fmt.Errorf("security state directory is required")
++	}
++	if create {
++		if err := os.MkdirAll(s.dir, 0700); err != nil {
++			return err
++		}
++	}
++	st, err := os.Lstat(s.dir)
++	if err != nil {
++		return err
++	}
++	if !st.IsDir() || st.Mode().Perm()&0077 != 0 {
++		return fmt.Errorf("security directory must be private and not a symlink")
++	}
++	return nil
++}
++
++func (s securityStore) locked(create bool, fn func() error) error {
++	if err := s.directory(create); err != nil {
++		return err
++	}
++	flags := os.O_RDONLY | syscall.O_NOFOLLOW
++	if create {
++		flags = os.O_RDWR | os.O_CREATE | syscall.O_NOFOLLOW
++	}
++	f, err := os.OpenFile(filepath.Join(s.dir, ".lock"), flags, 0600)
++	if err != nil {
++		return err
++	}
++	defer f.Close()
++	st, err := f.Stat()
++	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 {
++		return fmt.Errorf("invalid security lock file")
++	}
++	mode := syscall.LOCK_SH
++	if create {
++		mode = syscall.LOCK_EX
++	}
++	if err := syscall.Flock(int(f.Fd()), mode); err != nil {
++		return err
++	}
++	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
++	return fn()
++}
++
++func (s securityStore) atomicWrite(name string, raw []byte) error {
++	f, err := os.CreateTemp(s.dir, ".security-*")
++	if err != nil {
++		return err
++	}
++	tmp := f.Name()
++	defer os.Remove(tmp)
++	if _, err = f.Write(raw); err == nil {
++		err = f.Sync()
++	}
++	if closeErr := f.Close(); err == nil {
++		err = closeErr
++	}
++	if err != nil {
++		return err
++	}
++	if err = os.Rename(tmp, filepath.Join(s.dir, name)); err != nil {
++		return err
++	}
++	d, err := os.Open(s.dir)
++	if err != nil {
++		return err
++	}
++	defer d.Close()
++	return d.Sync()
++}
++
++func canonicalPSK(value string) (secure.PSK, error) {
++	p, err := secure.ParsePSK(value)
++	if err != nil || p.String() != value || p == secure.SentinelPSK() {
++		return secure.PSK{}, fmt.Errorf("invalid private credential")
++	}
++	return p, nil
++}
++
++func (s securityStore) read() (*securityState, *secure.Identity, error) {
++	raw, err := readPrivate(filepath.Join(s.dir, "state.json"))
++	if err != nil {
++		return nil, nil, err
++	}
++	var state securityState
++	d := json.NewDecoder(bytes.NewReader(raw))
++	d.DisallowUnknownFields()
++	if err = d.Decode(&state); err != nil {
++		return nil, nil, fmt.Errorf("corrupt security state: %w", err)
++	}
++	if err = d.Decode(new(any)); err != io.EOF {
++		return nil, nil, fmt.Errorf("trailing security state data")
++	}
++	if state.Version != 1 || state.AllowUnpaired == nil || state.Records == nil || len(state.Records) > securityRecordCapacity {
++		return nil, nil, fmt.Errorf("invalid security state schema")
++	}
++	if state.PairingPSK != "" {
++		if _, err = canonicalPSK(state.PairingPSK); err != nil {
++			return nil, nil, err
++		}
++	} else if state.PairingEnabled {
++		return nil, nil, fmt.Errorf("enabled pairing without a token")
++	}
++	seen := map[string]bool{}
++	peers := map[string]bool{}
++	for _, r := range state.Records {
++		p, err := canonicalPSK(r.PSK)
++		if err != nil {
++			return nil, nil, err
++		}
++		if seen[p.ID()] || r.PSK == state.PairingPSK {
++			return nil, nil, fmt.Errorf("duplicate security credential")
++		}
++		seen[p.ID()] = true
++		if r.ServerID != "" {
++			if _, err := secure.ParseID(r.ServerID); err != nil {
++				return nil, nil, fmt.Errorf("invalid paired server identity")
++			}
++			if peers[r.ServerID] {
++				return nil, nil, fmt.Errorf("duplicate server identity")
++			}
++			peers[r.ServerID] = true
++		}
++	}
++	key, err := readPrivate(filepath.Join(s.dir, "identity.key"))
++	if err != nil {
++		return nil, nil, err
++	}
++	enc := strings.TrimSpace(string(key))
++	p, err := secure.ParsePSK(enc)
++	if err != nil || p.String() != enc {
++		return nil, nil, fmt.Errorf("corrupt device identity")
++	}
++	id, err := secure.LoadOrGenerateIdentity(filepath.Join(s.dir, "identity.key"))
++	if err != nil {
++		return nil, nil, err
++	}
++	if state.ClientID != id.ID() {
++		return nil, nil, fmt.Errorf("security state identity mismatch")
++	}
++	return &state, id, nil
++}
++
++func (s securityStore) save(state *securityState) error {
++	raw, err := json.Marshal(state)
++	if err != nil {
++		return err
++	}
++	return s.atomicWrite("state.json", append(raw, '\n'))
++}
++
++func (s securityStore) loadOrCreate() (*securityState, *secure.Identity, error) {
++	state, id, err := s.read()
++	if !os.IsNotExist(err) {
++		return state, id, err
++	}
++	// A partial bootstrap or deleted credential file must not rotate identity
++	// or silently erase trust. Both files must be absent to initialize.
++	for _, name := range []string{"identity.key", "state.json"} {
++		if _, e := os.Lstat(filepath.Join(s.dir, name)); !os.IsNotExist(e) {
++			return nil, nil, fmt.Errorf("incomplete security state; refusing replacement")
++		}
++	}
++	id, err = secure.GenerateIdentity()
++	if err != nil {
++		return nil, nil, err
++	}
++	if err = s.atomicWrite("identity.key", []byte(base64.RawURLEncoding.EncodeToString(id.PrivateKey())+"\n")); err != nil {
++		return nil, nil, err
++	}
++	allow := true
++	state = &securityState{Version: 1, ClientID: id.ID(), AllowUnpaired: &allow, Records: []securityRecord{}}
++	if err = s.save(state); err != nil {
++		return nil, nil, err
++	}
++	return state, id, nil
++}
++
++func (s securityStore) update(fn func(*securityState) error) error {
++	return s.locked(true, func() error {
++		state, _, err := s.loadOrCreate()
++		if err != nil {
++			return err
++		}
++		if err = fn(state); err != nil {
++			return err
++		}
++		return s.save(state)
++	})
++}
++
++// SecurityCommand performs a local security operation; status is read-only.
++func SecurityCommand(dir, command string) (string, error) {
++	s := securityStore{dir: dir}
++	if dir == "" {
++		return "", fmt.Errorf("security state directory is required")
++	}
++	if command == "status" {
++		out := "client_id=\npaired=no\nallow_unpaired=yes\n"
++		if _, err := os.Lstat(dir); os.IsNotExist(err) {
++			return out, nil
++		}
++		err := s.locked(false, func() error {
++			state, _, err := s.read()
++			if err != nil {
++				return err
++			}
++			paired, allow := "no", "no"
++			if len(state.Records) > 0 {
++				paired = "yes"
++			}
++			if *state.AllowUnpaired {
++				allow = "yes"
++			}
++			out = fmt.Sprintf("client_id=%s\npaired=%s\nallow_unpaired=%s\n", state.ClientID, paired, allow)
++			return nil
++		})
++		// An existing empty directory is not initialized by read-only status.
++		if os.IsNotExist(err) {
++			entries, e := os.ReadDir(dir)
++			if e == nil && len(entries) == 0 {
++				return out, nil
++			}
++		}
++		return out, err
++	}
++	switch command {
++	case "pairing-token", "reset-pairings", "require-pairing", "allow-unpaired":
++	default:
++		return "", fmt.Errorf("unknown security command %q", command)
++	}
++	out := ""
++	err := s.update(func(state *securityState) error {
++		switch command {
++		case "pairing-token":
++			p, err := secure.NewPSK()
++			if err != nil {
++				return err
++			}
++			state.PairingPSK = p.String()
++			state.PairingEnabled = true
++			pub, err := secure.ParseID(state.ClientID)
++			if err != nil {
++				return err
++			}
++			body := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(append(pub, p[:]...))
++			out = "SP:0" + strings.ReplaceAll(body, "2", "9") + "\n"
++		case "reset-pairings":
++			state.Records = []securityRecord{}
++			state.PairingPSK = ""
++			state.PairingEnabled = false
++		case "require-pairing":
++			*state.AllowUnpaired = false
++		case "allow-unpaired":
++			*state.AllowUnpaired = true
++		}
++		return nil
++	})
++	if err != nil {
++		return "", err
++	}
++	return out, nil
++}
+diff --git a/pkg/protocol/security_state_test.go b/pkg/protocol/security_state_test.go
+new file mode 100644
+index 0000000..f5b3afb
+--- /dev/null
++++ b/pkg/protocol/security_state_test.go
+@@ -0,0 +1,137 @@
++// ABOUTME: Checks durable local credentials and identity-preserving trust mutations.
++// ABOUTME: Rejects corrupt state and verifies concurrent atomic private writes.
++package protocol
++
++import (
++	"encoding/base32"
++	"encoding/base64"
++	"github.com/Sendspin/sendspin-go/pkg/protocol/secure"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++)
++
++func decodeTestToken(t *testing.T, token string) (string, []byte) {
++	t.Helper()
++	if !strings.HasPrefix(token, "SP:0") {
++		t.Fatalf("invalid token prefix: %q", token)
++	}
++	raw, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ReplaceAll(strings.TrimSpace(token[4:]), "9", "2"))
++	if err != nil || len(raw) != 64 {
++		t.Fatalf("invalid token body: %v (len %d)", err, len(raw))
++	}
++	return base64.RawURLEncoding.EncodeToString(raw[:32]), raw[32:]
++}
++
++func TestSecurityCommandsDurableIdentityPolicyAndReset(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "private")
++	out, err := SecurityCommand(dir, "status")
++	if err != nil || out != "client_id=\npaired=no\nallow_unpaired=yes\n" {
++		t.Fatalf("initial status: %q %v", out, err)
++	}
++	if _, err := os.Stat(dir); !os.IsNotExist(err) {
++		t.Fatal("read-only status initialized state")
++	}
++	token, err := SecurityCommand(dir, "pairing-token")
++	if err != nil {
++		t.Fatal(err)
++	}
++	id, _ := decodeTestToken(t, token)
++	p, _ := secure.NewPSK()
++	peer, _ := secure.GenerateIdentity()
++	if err := (securityStore{dir: dir}).update(func(s *securityState) error {
++		s.Records = []securityRecord{{ServerID: peer.ID(), PSK: p.String()}}
++		return nil
++	}); err != nil {
++		t.Fatal(err)
++	}
++	if out, err := SecurityCommand(dir, "status"); err != nil || !strings.Contains(out, "paired=yes\n") {
++		t.Fatalf("record not present: %q %v", out, err)
++	}
++	if out, err := SecurityCommand(dir, "require-pairing"); err != nil || out != "" {
++		t.Fatalf("require: %q %v", out, err)
++	}
++	if out, err := SecurityCommand(dir, "status"); err != nil || out != "client_id="+id+"\npaired=yes\nallow_unpaired=no\n" {
++		t.Fatalf("policy changed pairings/identity: %q %v", out, err)
++	}
++	if out, err := SecurityCommand(dir, "reset-pairings"); err != nil || out != "" {
++		t.Fatalf("reset: %q %v", out, err)
++	}
++	want := "client_id=" + id + "\npaired=no\nallow_unpaired=no\n"
++	if out, err := SecurityCommand(dir, "status"); err != nil || out != want {
++		t.Fatalf("reset status: %q %v", out, err)
++	}
++	raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
++	if err != nil || strings.Contains(string(raw), "pairing_psk") || strings.Contains(string(raw), p.String()) {
++		t.Fatalf("reset retained credentials: %v", err)
++	}
++	if _, err := SecurityCommand(dir, "allow-unpaired"); err != nil {
++		t.Fatal(err)
++	}
++	if out, err := SecurityCommand(dir, "status"); err != nil || out != strings.Replace(want, "allow_unpaired=no", "allow_unpaired=yes", 1) {
++		t.Fatalf("policy: %q %v", out, err)
++	}
++	for _, name := range []string{"identity.key", "state.json", ".lock"} {
++		st, err := os.Stat(filepath.Join(dir, name))
++		if err != nil || st.Mode().Perm() != 0600 {
++			t.Fatalf("private mode %s: %v %v", name, st, err)
++		}
++	}
++	st, _ := os.Stat(dir)
++	if st.Mode().Perm() != 0700 {
++		t.Fatalf("directory mode %o", st.Mode().Perm())
++	}
++}
++
++func TestSecurityCorruptStateRejectedWithoutReplacement(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "private")
++	if _, err := SecurityCommand(dir, "pairing-token"); err != nil {
++		t.Fatal(err)
++	}
++	path := filepath.Join(dir, "state.json")
++	bad := []byte(`{"version":1,"allow_unpaired":true,"records":[{"server_id":"bad","psk":"bad"}]}`)
++	if err := os.WriteFile(path, bad, 0600); err != nil {
++		t.Fatal(err)
++	}
++	for _, cmd := range []string{"status", "pairing-token", "reset-pairings"} {
++		if _, err := SecurityCommand(dir, cmd); err == nil {
++			t.Fatalf("%s accepted corrupt credentials", cmd)
++		}
++	}
++	got, _ := os.ReadFile(path)
++	if string(got) != string(bad) {
++		t.Fatal("corrupt state was silently replaced")
++	}
++}
++
++func TestSecurityConcurrentTokenWritesKeepIdentity(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "private")
++	var wg sync.WaitGroup
++	outs := make(chan string, 12)
++	errs := make(chan error, 12)
++	for i := 0; i < 12; i++ {
++		wg.Add(1)
++		go func() { defer wg.Done(); out, err := SecurityCommand(dir, "pairing-token"); outs <- out; errs <- err }()
++	}
++	wg.Wait()
++	close(outs)
++	close(errs)
++	for err := range errs {
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	id := ""
++	for out := range outs {
++		got, _ := decodeTestToken(t, out)
++		if id != "" && got != id {
++			t.Fatal("concurrent initialization rotated identity")
++		}
++		id = got
++	}
++	if out, err := SecurityCommand(dir, "status"); err != nil || !strings.Contains(out, "client_id="+id+"\n") {
++		t.Fatalf("durable state: %q %v", out, err)
++	}
++}
+diff --git a/pkg/sendspin/player_lifecycle_test.go b/pkg/sendspin/player_lifecycle_test.go
+new file mode 100644
+index 0000000..392f990
+--- /dev/null
++++ b/pkg/sendspin/player_lifecycle_test.go
+@@ -0,0 +1,315 @@
++// ABOUTME: Deterministic retirement regressions for disconnected receiver generations.
++// ABOUTME: Checks consumer exit, reconnect ordering, and safe repeated cleanup.
++package sendspin
++
++import (
++	"context"
++	"fmt"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/Sendspin/sendspin-go/pkg/audio"
++	"github.com/Sendspin/sendspin-go/pkg/audio/decode"
++)
++
++type retirementDecoder struct{ closes atomic.Int32 }
++
++func (d *retirementDecoder) Decode([]byte) ([]int32, error) { return []int32{1, -1}, nil }
++func (d *retirementDecoder) Close() error                   { d.closes.Add(1); return nil }
++
++func TestPlayerConsumerRetiresOnReceiverCancellation(t *testing.T) {
++	p, err := NewPlayer(PlayerConfig{Output: &fakeVolumeOutput{}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer p.cancel()
++	r, err := NewReceiver(ReceiverConfig{ServerAddr: "unused:1"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	done := make(chan struct{})
++	go func() { p.consumeAudio(r); close(done) }()
++	r.cancel()
++	select {
++	case <-done:
++	case <-time.After(time.Second):
++		t.Fatal("old audio consumer survived receiver cancellation")
++	}
++}
++
++func TestPlayerReconnectRetiresPreviousPipelineBeforeRediscovery(t *testing.T) {
++	r, err := NewReceiver(ReceiverConfig{ServerAddr: "unused:1"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	d := &retirementDecoder{}
++	s := NewScheduler(r.clockSync, 20, 0)
++	r.decoder = d
++	r.scheduler = s
++	schedulerDone := make(chan struct{})
++	go func() { s.Run(); close(schedulerDone) }()
++	defer s.Stop()
++	observed := make(chan error, 1)
++	p, err := NewPlayer(PlayerConfig{ServerAddr: "localhost:99999", Output: &fakeVolumeOutput{}, Reconnect: ReconnectConfig{Enabled: true, InitialDelay: time.Millisecond, MaxAttempts: 1, Rediscover: func(context.Context) (string, error) {
++		if s.ctx.Err() == nil || d.closes.Load() != 1 {
++			observed <- fmt.Errorf("previous resources still live: scheduler=%v decoder closes=%d", s.ctx.Err(), d.closes.Load())
++		} else {
++			select {
++			case _, ok := <-r.Output():
++				if ok {
++					observed <- fmt.Errorf("old output not closed")
++				} else {
++					observed <- nil
++				}
++			default:
++				observed <- fmt.Errorf("old output still open")
++			}
++		}
++		return "localhost:99999", nil
++	}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer p.cancel()
++	loopDone := make(chan struct{})
++	go func() { p.runReconnectLoop(r); close(loopDone) }()
++	r.cancel()
++	select {
++	case err = <-observed:
++		if err != nil {
++			t.Error(err)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("rediscovery not reached")
++	}
++	select {
++	case <-loopDone:
++	case <-time.After(time.Second):
++		t.Fatal("bounded reconnect did not end")
++	}
++	if s.ctx.Err() != nil {
++		select {
++		case <-schedulerDone:
++		case <-time.After(time.Second):
++			t.Fatal("retired scheduler did not exit")
++		}
++	}
++}
++
++func TestReceiverRepeatedConcurrentCloseReleasesResourcesOnce(t *testing.T) {
++	r, err := NewReceiver(ReceiverConfig{ServerAddr: "unused:1"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	d := &retirementDecoder{}
++	s := NewScheduler(r.clockSync, 20, 0)
++	r.decoder = d
++	r.scheduler = s
++	var wg sync.WaitGroup
++	failures := make(chan any, 8)
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			defer func() {
++				if p := recover(); p != nil {
++					failures <- p
++				}
++			}()
++			if err := r.Close(); err != nil {
++				failures <- err
++			}
++		}()
++	}
++	wg.Wait()
++	close(failures)
++	for failure := range failures {
++		t.Errorf("repeated Close failed: %v", failure)
++	}
++	if d.closes.Load() != 1 {
++		t.Errorf("decoder released %d times", d.closes.Load())
++	}
++	if s.ctx.Err() == nil {
++		t.Error("scheduler not stopped")
++	}
++	select {
++	case _, ok := <-r.Output():
++		if ok {
++			t.Error("output not closed")
++		}
++	default:
++		t.Error("output still open")
++	}
++}
++
++func retirementServer(t *testing.T) (*Server, string) {
++	t.Helper()
++	s, err := NewServer(ServerConfig{Port: 0, Name: "retirement-peer", Source: NewTestTone(48000, 2)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	ended := make(chan error, 1)
++	go func() { ended <- s.Start() }()
++	t.Cleanup(func() {
++		s.Stop()
++		select {
++		case <-ended:
++		case <-time.After(3 * time.Second):
++			t.Error("peer did not stop")
++		}
++	})
++	return s, fmt.Sprintf("localhost:%d", waitForServerPort(t, s))
++}
++
++func TestPlayerReconnectRetiresLiveReceiver(t *testing.T) {
++	_, addr := retirementServer(t)
++	decoders := make(chan *retirementDecoder, 4)
++	p, err := NewPlayer(PlayerConfig{ServerAddr: addr, PlayerName: "retirement-player", ClientID: "retirement-client", Volume: 0, BufferMs: 20, PreferredCodec: "pcm", MaxSampleRate: 48000, MaxBitDepth: 16, Output: &fakeVolumeOutput{},
++		DecoderFactory: func(audio.Format) (decode.Decoder, error) { d := &retirementDecoder{}; decoders <- d; return d, nil },
++		Reconnect:      ReconnectConfig{Enabled: true, InitialDelay: time.Millisecond, MaxAttempts: 2},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer p.Close()
++	if err = p.Connect(); err != nil {
++		t.Fatal(err)
++	}
++	p.stateMu.Lock()
++	old := p.receiver
++	p.stateMu.Unlock()
++	var decoder *retirementDecoder
++	select {
++	case decoder = <-decoders:
++	case <-time.After(time.Second):
++		t.Fatal("initial stream did not start")
++	}
++	var scheduler *Scheduler
++	waitFor(t, time.Second, func() bool { scheduler = old.currentScheduler(); return scheduler != nil }, "old scheduler installation")
++	old.client.Close()
++	waitFor(t, 2*time.Second, func() bool { p.stateMu.Lock(); defer p.stateMu.Unlock(); return p.receiver != old && p.state.Connected }, "replacement receiver")
++	if decoder.closes.Load() != 1 || scheduler.ctx.Err() == nil {
++		t.Fatalf("live receiver leaked resources: closes=%d scheduler=%v", decoder.closes.Load(), scheduler.ctx.Err())
++	}
++	for {
++		select {
++		case _, ok := <-old.Output():
++			if !ok {
++				goto retired
++			}
++		default:
++			t.Fatal("old output remains open")
++		}
++	}
++retired:
++	if err = old.Close(); err != nil {
++		t.Fatal(err)
++	} // watcher and player both retire it.
++}
++
++type blockingRetirementDecoder struct {
++	retirementDecoder
++	entered chan struct{}
++	release chan struct{}
++	once    sync.Once
++}
++
++func (d *blockingRetirementDecoder) Decode(data []byte) ([]int32, error) {
++	d.once.Do(func() { close(d.entered); <-d.release })
++	return d.retirementDecoder.Decode(data)
++}
++
++func TestReceiverShutdownJoinsActiveDecodeAndBlockedOutput(t *testing.T) {
++	_, addr := retirementServer(t)
++	d := &blockingRetirementDecoder{entered: make(chan struct{}), release: make(chan struct{})}
++	var release sync.Once
++	defer release.Do(func() { close(d.release) })
++	r, err := NewReceiver(ReceiverConfig{ServerAddr: addr, PlayerName: "active-decode-player", ClientID: "active-decode-shutdown", BufferMs: 20, PreferredCodec: "pcm", MaxSampleRate: 48000, MaxBitDepth: 16, DecoderFactory: func(audio.Format) (decode.Decoder, error) { return d, nil }})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = r.Connect(); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case <-d.entered:
++	case <-time.After(time.Second):
++		t.Fatal("decode never entered")
++	}
++	// Saturate the downstream output while a decode is in flight. The active
++	// scheduler pump must exit before shutdown closes this channel.
++	for i := 0; i < cap(r.output); i++ {
++		r.output <- audio.Buffer{Samples: []int32{1, -1}}
++	}
++	// The Decode entry signal follows installation; streamMu is held by
++	// that decode, so this generation cannot be replaced during this setup.
++	scheduler := r.scheduler
++	scheduler.output <- audio.Buffer{Samples: []int32{2, -2}}
++	waitFor(t, time.Second, func() bool { return len(scheduler.output) == 0 }, "pump blocked on full receiver output")
++	closed := make(chan error, 1)
++	go func() { closed <- r.Close() }()
++	select {
++	case <-r.Done():
++	case <-time.After(time.Second):
++		t.Fatal("shutdown did not cancel receiver")
++	}
++	select {
++	case err = <-closed:
++		t.Fatalf("Close returned while Decode still owns decoder: %v", err)
++	case <-time.After(25 * time.Millisecond):
++	}
++	if d.closes.Load() != 0 {
++		t.Fatal("decoder closed during Decode")
++	}
++	release.Do(func() { close(d.release) })
++	select {
++	case err = <-closed:
++		if err != nil {
++			t.Fatal(err)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("shutdown did not join pipeline")
++	}
++	if d.closes.Load() != 1 {
++		t.Fatalf("decoder closes=%d", d.closes.Load())
++	}
++	for range r.Output() {
++	} // Buffered samples drain to a closed channel.
++	if err = r.Close(); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestPlayerReconnectStateCallbackCanClose(t *testing.T) {
++	_, addr := retirementServer(t)
++	closed := make(chan struct{})
++	var p *Player
++	var once sync.Once
++	var err error
++	p, err = NewPlayer(PlayerConfig{ServerAddr: addr, PlayerName: "callback-shutdown-player", ClientID: "callback-shutdown", Output: &fakeVolumeOutput{}, Reconnect: ReconnectConfig{Enabled: true, InitialDelay: time.Millisecond, MaxAttempts: 1},
++		OnStateChange: func(s PlayerState) {
++			if s.State == "reconnecting" {
++				p.Close()
++				once.Do(func() { close(closed) })
++			}
++		},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer p.Close()
++	if err = p.Connect(); err != nil {
++		t.Fatal(err)
++	}
++	p.stateMu.Lock()
++	r := p.receiver
++	p.stateMu.Unlock()
++	r.client.Close()
++	select {
++	case <-closed:
++	case <-time.After(time.Second):
++		t.Fatal("shutdown self-waited in reconnect callback")
++	}
++}
+diff --git a/pkg/sendspin/player_secure_integration_test.go b/pkg/sendspin/player_secure_integration_test.go
+new file mode 100644
+index 0000000..fa309de
+--- /dev/null
++++ b/pkg/sendspin/player_secure_integration_test.go
+@@ -0,0 +1,142 @@
++// ABOUTME: Exercises Player-to-Receiver secure configuration through real PCM decoding.
++// ABOUTME: Uses an isolated output sink; physical audio remains a separate hardware gate.
++package sendspin
++
++import (
++	"encoding/binary"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Sendspin/sendspin-go/pkg/protocol"
++	"github.com/Sendspin/sendspin-go/pkg/protocol/secure"
++	"github.com/Sendspin/sendspin-go/pkg/protocol/session"
++	"github.com/gorilla/websocket"
++)
++
++func TestPlayerSecurePCMThroughReceiver(t *testing.T) {
++	id, _ := secure.GenerateIdentity()
++	result := make(chan error, 1)
++	up := websocket.Upgrader{}
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		ws, err := up.Upgrade(w, r, nil)
++		if err != nil {
++			result <- err
++			return
++		}
++		defer ws.Close()
++		conn, _, err := secure.ServerHandshake(ws, secure.ServerHandshakeConfig{Identity: id, HandshakeTimeout: time.Second})
++		if err != nil {
++			result <- err
++			return
++		}
++		_, err = session.EstablishServer(conn, session.ServerConfig{ServerName: "PCM-peer", InitialActivities: []session.Activity{session.ActivityPlayback}})
++		if err != nil {
++			result <- err
++			return
++		}
++		stateCount := 0
++		ws.SetReadDeadline(time.Now().Add(5 * time.Second))
++		for {
++			_, raw, err := conn.ReadMessage()
++			if err != nil {
++				result <- err
++				return
++			}
++			var env session.Envelope
++			if err = json.Unmarshal(raw, &env); err != nil {
++				result <- err
++				return
++			}
++			switch env.Type {
++			case "client/time":
++				var p session.ClientTime
++				json.Unmarshal(env.Payload, &p)
++				now := time.Now().UnixMicro()
++				if err = conn.WriteJSON(protocol.Message{Type: "server/time", Payload: session.ServerTime{ClientTransmitted: p.ClientTransmitted, ServerReceived: now, ServerTransmitted: now}}); err != nil {
++					result <- err
++					return
++				}
++			case "client/state":
++				stateCount++
++				var state struct {
++					Player struct {
++						Static int `json:"static_delay_ms"`
++						Lead   int `json:"required_lead_time_ms"`
++						Buffer int `json:"min_buffer_ms"`
++						Volume int `json:"volume"`
++					} `json:"player"`
++				}
++				json.Unmarshal(env.Payload, &state)
++				if state.Player.Static != 7 || state.Player.Lead != 20 || state.Player.Buffer != 20 || state.Player.Volume != 0 {
++					result <- fmt.Errorf("incorrect forwarded state: %s", raw)
++					return
++				}
++				if stateCount == 2 {
++					conn.WriteJSON(protocol.Message{Type: "stream/start", Payload: protocol.StreamStart{Player: &protocol.StreamStartPlayer{Codec: "pcm", SampleRate: 48000, Channels: 2, BitDepth: 16}}})
++					// Give the receiver's stream-start consumer time to install the
++					// real decoder before supplying independently generated PCM.
++					time.Sleep(50 * time.Millisecond)
++					pcm := make([]byte, 8+960*4)
++					for i := 8; i < len(pcm); i += 4 {
++						binary.LittleEndian.PutUint16(pcm[i:], 4096)
++						binary.LittleEndian.PutUint16(pcm[i+2:], 61440)
++					}
++					start := time.Now().UnixMicro() + 200000
++					for i := 0; i < 10; i++ {
++						binary.BigEndian.PutUint64(pcm, uint64(start+int64(i)*20000))
++						if err = conn.WriteMessage(protocol.AudioChunkMessageType, pcm); err != nil {
++							result <- err
++							return
++						}
++					}
++					result <- nil
++				}
++			}
++		}
++	}))
++	defer srv.Close()
++	decoded := make(chan []int32, 1)
++	p, err := NewPlayer(PlayerConfig{Security: &protocol.SecureConfig{StateDir: filepath.Join(t.TempDir(), "private")},
++		ServerAddr: strings.TrimPrefix(srv.URL, "http://"), PlayerName: "secure-player", Volume: 0,
++		BufferMs: 20, StaticDelayMs: 7, MaxSampleRate: 48000, MaxBitDepth: 16, Output: &fakeVolumeOutput{},
++		ProcessCallback: func(samples []int32) {
++			select {
++			case decoded <- append([]int32(nil), samples...):
++			default:
++			}
++		},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer p.Close()
++	if err = p.Connect(); err != nil {
++		t.Fatal(err)
++	}
++	if err = <-result; err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case samples := <-decoded:
++		if len(samples) != 1920 {
++			t.Fatalf("wrong PCM sample count: %d", len(samples))
++		}
++		for i, s := range samples {
++			want := int32(1048576)
++			if i%2 == 1 {
++				want = -1048576
++			}
++			if s != want {
++				t.Fatalf("sample %d: got %d want %d", i, s, want)
++			}
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatal("no decrypted and decoded player output")
++	}
++}
+diff --git a/pkg/sendspin/receiver_shutdown_test.go b/pkg/sendspin/receiver_shutdown_test.go
+new file mode 100644
+index 0000000..c6984bc
+--- /dev/null
++++ b/pkg/sendspin/receiver_shutdown_test.go
+@@ -0,0 +1,94 @@
++// ABOUTME: Regression tests for receiver shutdown under command backpressure
++// ABOUTME: Proves local Close remains bounded when OnCommand is stalled
++package sendspin
++
++import (
++	"fmt"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/Sendspin/sendspin-go/pkg/protocol"
++)
++
++func TestReceiver_CloseIsBoundedWhenCommandCallbackStalls(t *testing.T) {
++	server, err := NewServer(ServerConfig{
++		Port:   0,
++		Name:   "Blocked Command Shutdown Test Server",
++		Source: NewTestTone(48000, 2),
++	})
++	if err != nil {
++		t.Fatalf("NewServer: %v", err)
++	}
++	errChan := make(chan error, 1)
++	go func() { errChan <- server.Start() }()
++	defer func() {
++		server.Stop()
++		select {
++		case <-errChan:
++		case <-time.After(5 * time.Second):
++			t.Error("server stop timeout")
++		}
++	}()
++
++	callbackEntered := make(chan struct{})
++	releaseCallback := make(chan struct{})
++	var enteredOnce sync.Once
++	receiver, err := NewReceiver(ReceiverConfig{
++		ServerAddr: fmt.Sprintf("localhost:%d", waitForServerPort(t, server)),
++		PlayerName: "Blocked Command Shutdown Client",
++		ClientID:   "blocked-command-shutdown-client",
++		OnCommand: func(protocol.PlayerCommand) {
++			enteredOnce.Do(func() { close(callbackEntered) })
++			<-releaseCallback
++		},
++	})
++	if err != nil {
++		t.Fatalf("NewReceiver: %v", err)
++	}
++	if err := receiver.Connect(); err != nil {
++		t.Fatalf("Receiver.Connect: %v", err)
++	}
++
++	var serverClient *ServerClient
++	waitFor(t, 3*time.Second, func() bool {
++		clients := server.Group().Clients()
++		if len(clients) == 0 {
++			return false
++		}
++		serverClient = clients[0]
++		return true
++	}, "receiver to join server")
++
++	for volume := 1; volume <= 25; volume++ {
++		command := protocol.PlayerCommand{Command: "volume", Volume: volume}
++		if err := serverClient.Send(
++			"server/command",
++			protocol.ServerCommandMessage{Player: &command},
++		); err != nil {
++			close(releaseCallback)
++			t.Fatalf("send command %d: %v", volume, err)
++		}
++	}
++	select {
++	case <-callbackEntered:
++	case <-time.After(2 * time.Second):
++		close(releaseCallback)
++		t.Fatal("command callback never blocked")
++	}
++	// Give the server writer time to put the remaining burst on the socket.
++	time.Sleep(50 * time.Millisecond)
++
++	closed := make(chan error, 1)
++	go func() { closed <- receiver.Close() }()
++	select {
++	case err := <-closed:
++		if err != nil {
++			t.Errorf("Receiver.Close: %v", err)
++		}
++	case <-time.After(time.Second):
++		close(releaseCallback)
++		t.Fatal("Receiver.Close blocked behind command backpressure")
++	}
++	close(releaseCallback)
++}
+diff --git a/pkg/sendspin/receiver_startup_test.go b/pkg/sendspin/receiver_startup_test.go
+new file mode 100644
+index 0000000..244c082
+--- /dev/null
++++ b/pkg/sendspin/receiver_startup_test.go
+@@ -0,0 +1,150 @@
++// ABOUTME: Holds stream/output initialization while the first PCM burst arrives.
++// ABOUTME: Checks bounded startup backpressure, single-burst delivery and cancellation.
++package sendspin
++
++import (
++	"encoding/binary"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/Sendspin/sendspin-go/pkg/audio"
++	"github.com/Sendspin/sendspin-go/pkg/audio/decode"
++	"github.com/Sendspin/sendspin-go/pkg/protocol"
++)
++
++func TestReceiverFirstBurstWaitsForStreamCallback(t *testing.T) {
++	entered := make(chan struct{})
++	release := make(chan struct{})
++	var releaseOnce sync.Once
++	r, err := NewReceiver(ReceiverConfig{ServerAddr: "unused:1", BufferMs: 20, OnStreamStart: func(audio.Format) { close(entered); <-release }})
++	if err != nil {
++		t.Fatal(err)
++	}
++	r.client = protocol.NewClient(protocol.Config{})
++	streamDone := make(chan struct{})
++	audioDone := make(chan struct{})
++	audioStarted := false
++	defer func() {
++		releaseOnce.Do(func() { close(release) })
++		r.Close()
++		waitForStartupWorker(t, streamDone)
++		if audioStarted {
++			waitForStartupWorker(t, audioDone)
++		}
++	}()
++	go func() { r.handleStreamStart(); close(streamDone) }()
++	r.client.StreamStart <- protocol.StreamStart{Player: &protocol.StreamStartPlayer{Codec: "pcm", SampleRate: 48000, Channels: 2, BitDepth: 16}}
++	select {
++	case <-entered:
++	case <-time.After(time.Second):
++		t.Fatal("stream callback not entered")
++	}
++	pcm := make([]byte, 4)
++	binary.LittleEndian.PutUint16(pcm, 4096)
++	binary.LittleEndian.PutUint16(pcm[2:], 61440)
++	// Fill exactly the existing bounded protocol queue before starting its
++	// consumer, then send one last chunk of the same burst. While the callback
++	// is held, accepting that last chunk proves an earlier chunk was consumed
++	// before a decode/scheduler pipeline could have been installed.
++	count := cap(r.client.AudioChunks) + 1
++	timestamp := time.Now().UnixMicro() + 300000
++	chunk := protocol.AudioChunk{Timestamp: timestamp, Data: pcm}
++	for i := 0; i < count-1; i++ {
++		r.client.AudioChunks <- chunk
++	}
++	accepted := make(chan struct{})
++	go func() {
++		select {
++		case r.client.AudioChunks <- chunk:
++			close(accepted)
++		case <-r.Done():
++		}
++	}()
++	audioStarted = true
++	go func() { r.handleAudioChunks(); close(audioDone) }()
++	select {
++	case <-accepted:
++		t.Error("initial PCM consumed before stream callback completed (instead of bounded backpressure)")
++	case <-time.After(25 * time.Millisecond): // Negative assertion, not a retry/sleep workaround.
++	}
++	releaseOnce.Do(func() { close(release) })
++	select {
++	case <-accepted:
++	case <-time.After(time.Second):
++		t.Fatal("queued burst did not resume after initialization")
++	}
++	deadline := time.NewTimer(time.Second)
++	defer deadline.Stop()
++	for i := 0; i < count; i++ {
++		select {
++		case buf := <-r.Output():
++			if buf.Timestamp != timestamp || len(buf.Samples) != 2 || buf.Samples[0] != 1048576 || buf.Samples[1] != -1048576 {
++				t.Fatalf("first burst PCM mismatch: %+v", buf)
++			}
++		case <-deadline.C:
++			t.Fatalf("single initial burst delivered %d/%d chunks; no second burst sent", i, count)
++		}
++	}
++}
++
++func TestReceiverStartupWaitCancelsBeforeCallbackReturns(t *testing.T) {
++	entered := make(chan struct{})
++	release := make(chan struct{})
++	var releaseOnce sync.Once
++	d := &retirementDecoder{}
++	r, err := NewReceiver(ReceiverConfig{ServerAddr: "unused:1", OnStreamStart: func(audio.Format) { close(entered); <-release }, DecoderFactory: func(audio.Format) (decode.Decoder, error) { return d, nil }})
++	if err != nil {
++		t.Fatal(err)
++	}
++	r.client = protocol.NewClient(protocol.Config{})
++	streamDone := make(chan struct{})
++	audioDone := make(chan struct{})
++	go func() { r.handleStreamStart(); close(streamDone) }()
++	go func() { r.handleAudioChunks(); close(audioDone) }()
++	defer func() {
++		releaseOnce.Do(func() { close(release) })
++		r.Close()
++		waitForStartupWorker(t, streamDone)
++		waitForStartupWorker(t, audioDone)
++	}()
++	r.client.StreamStart <- protocol.StreamStart{Player: &protocol.StreamStartPlayer{Codec: "pcm", SampleRate: 48000, Channels: 2, BitDepth: 16}}
++	select {
++	case <-entered:
++	case <-time.After(time.Second):
++		t.Fatal("callback not entered")
++	}
++	closed := make(chan error, 1)
++	go func() { closed <- r.Close() }()
++	select {
++	case err = <-closed:
++		if err != nil {
++			t.Fatal(err)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("shutdown joined stalled startup callback")
++	}
++	select {
++	case <-audioDone:
++	case <-time.After(time.Second):
++		t.Fatal("audio worker survived cancellation before first stream")
++	}
++	releaseOnce.Do(func() { close(release) })
++	select {
++	case <-streamDone:
++	case <-time.After(time.Second):
++		t.Fatal("stream handler did not retire")
++	}
++	if d.closes.Load() != 1 || r.currentScheduler() != nil {
++		t.Fatalf("cancelled startup installed/leaked resources: closes=%d scheduler=%v", d.closes.Load(), r.currentScheduler())
++	}
++}
++
++func waitForStartupWorker(t *testing.T, done <-chan struct{}) {
++	t.Helper()
++	select {
++	case <-done:
++	case <-time.After(time.Second):
++		t.Error("startup worker did not exit after cleanup")
++	}
++}

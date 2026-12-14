@@ -4,6 +4,7 @@ import os
 from dataclasses import replace
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -21,11 +22,12 @@ from pcp_sendspin.build import (
     image_toolchain_provenance,
     obtain_artifact,
     patch_onboot,
-    prepare_www_overlay,
+    prepare_shared_web_overlay,
     project_input_provenance,
     rewrite_tar_member,
     sha256_file,
     sha256_tree,
+    stamp_runtime_version,
     write_rebuild_source_bundle,
     verify_release_patch_provenance,
     verify_sha256,
@@ -33,12 +35,23 @@ from pcp_sendspin.build import (
 
 
 class ReleaseProfileTests(unittest.TestCase):
+    def test_build_rejects_missing_or_conflicting_credentials_before_using_image(self):
+        for options in ([], ["--signature", "sig", "--signing-key", "key"]):
+            with self.subTest(options=options):
+                result = subprocess.run([sys.executable, "-B", "-m", "pcp_sendspin.build",
+                                         "--image", "/nonexistent/image", *options],
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--signing-key", result.stderr)
+                self.assertIn("--signature", result.stderr)
+                self.assertNotIn("unrecognized arguments", result.stderr)
+
     def test_current_overlay_compatible_profile_is_the_cli_default(self):
         args = build_parser().parse_args([])
 
         self.assertEqual(
             args.profile,
-            "pcp-11.1.0-sendspin-0.1.1-pcp-equalizer-dropdown.5-diagnostics.1",
+            "pcp-11.1.0-sendspin-cpp-cli-web-updates.3",
         )
 
     def test_pcp_1110_profile_is_fully_pinned(self):
@@ -260,25 +273,32 @@ class ReleaseProfileTests(unittest.TestCase):
             "piCorePlayer11.1.0-sendspin-"
             "v0.1.1-pcp-equalizer-dropdown.5-diagnostics.1-arm64",
         )
-        self.assertTrue(current.buildable_with_current_overlays)
-        self.assertIsNone(current.superseded_by)
+        self.assertFalse(current.buildable_with_current_overlays)
+        self.assertEqual(current.superseded_by, "pcp-11.1.0-sendspin-0.1.1-pcp-encrypted.1")
 
     def test_historical_equalizer_profile_is_preserved_but_not_rebuilt_with_new_overlays(self):
         historical = RELEASES[
             "pcp-11.1.0-sendspin-0.1.1-pcp-equalizer-safety-fix.2"
         ]
         current = RELEASES[
-            "pcp-11.1.0-sendspin-0.1.1-pcp-equalizer-dropdown.5-diagnostics.1"
+            "pcp-11.1.0-sendspin-cpp-cli-web-updates.3"
         ]
 
         self.assertFalse(historical.buildable_with_current_overlays)
-        self.assertEqual(historical.superseded_by, current.name)
+        self.assertEqual(
+            historical.superseded_by,
+            "pcp-11.1.0-sendspin-0.1.1-pcp-equalizer-dropdown.5-diagnostics.1",
+        )
         self.assertTrue(current.buildable_with_current_overlays)
         self.assertIsNone(current.superseded_by)
 
     def test_recorded_patch_hashes_match_tracked_patch_files(self):
         for profile in RELEASES.values():
             with self.subTest(profile=profile.name):
+                # Historical builders and input locks live in their rebuild-source
+                # bundles. Their patches are still in this checkout.
+                if not profile.buildable_with_current_overlays:
+                    profile = replace(profile, additional_source_hashes=())
                 verify_release_patch_provenance(profile)
 
     def test_recorded_patches_are_well_formed_git_diffs(self):
@@ -318,7 +338,11 @@ class ReleaseProfileTests(unittest.TestCase):
             with self.subTest(profile=profile.name):
                 self.assertEqual(len(profile.sendspin_cli_revision), 40)
                 self.assertEqual(len(profile.sendspin_library_revision), 40)
-                self.assertTrue(profile.sendspin_go_version.startswith("go1."))
+                if profile.player_backend == "cpp":
+                    self.assertIsNone(profile.sendspin_go_version)
+                    self.assertRegex(profile.sendspin_binary_sha256, r"^[0-9a-f]{64}$")
+                else:
+                    self.assertTrue(profile.sendspin_go_version.startswith("go1."))
                 self.assertEqual(
                     profile.sendspin_patch_path is None,
                     profile.sendspin_patch_sha256 is None,
@@ -393,6 +417,34 @@ class ImageToolchainProvenanceTests(unittest.TestCase):
                 recorded = provenance[command]
                 self.assertTrue(recorded["version"])
                 self.assertRegex(recorded["binary_sha256"], r"^[0-9a-f]{64}$")
+
+
+class RuntimeVersionStampTests(unittest.TestCase):
+    def test_stamps_artifact_version_into_runtime_tree(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            tree = Path(tempdir)
+            profile = RELEASES["pcp-11.1.0-sendspin-0.1.1"]
+
+            version_file = stamp_runtime_version(tree, profile)
+
+            self.assertEqual(version_file.read_text(), "v0.1.1\n")
+            self.assertEqual(
+                version_file,
+                tree / "usr/local/share/pcp-sendspin/version",
+            )
+
+    def test_stamp_overwrites_existing_version_file(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            tree = Path(tempdir)
+            target = tree / "usr/local/share/pcp-sendspin"
+            target.mkdir(parents=True)
+            (target / "version").write_text("stale\n")
+
+            stamp_runtime_version(tree, RELEASES["pcp-11.1.0-sendspin-0.1.1"])
+
+            self.assertEqual(
+                (target / "version").read_text(), "v0.1.1\n"
+            )
 
 
 class OnbootPatchTests(unittest.TestCase):
@@ -475,7 +527,7 @@ function pcp_log_show() {
             stock_diagnostics.chmod(0o755)
             tree = root / "www-tree"
 
-            prepare_www_overlay(stock, stock_diagnostics, tree)
+            prepare_shared_web_overlay(stock, stock_diagnostics, tree)
 
             conflicting_navigation = tree / "var/www/cgi-bin/pcp-functions"
             conflicting_diagnostics = tree / "var/www/cgi-bin/diag_logs.cgi"
@@ -529,7 +581,7 @@ function pcp_log_show() {
             stock_diagnostics.write_text(self.STOCK_DIAGNOSTICS)
             stock_diagnostics.chmod(0o755)
             tree = root / "www-tree"
-            prepare_www_overlay(stock, stock_diagnostics, tree)
+            prepare_shared_web_overlay(stock, stock_diagnostics, tree)
 
             staged_navigation = tree / "usr/local/share/pcp-sendspin/pcp-functions"
             missing_diagnostics = tree / "usr/local/share/pcp-sendspin/missing.cgi"

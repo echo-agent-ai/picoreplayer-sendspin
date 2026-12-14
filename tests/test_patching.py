@@ -163,6 +163,30 @@ fi
         self.assertLess(patched.index("pcp-sendspin-start"), patched.index("# LMS auto start"))
         self.assertEqual(patched.count("pcp-sendspin-start"), 1)
 
+    def test_adds_watchdog_launch_after_successful_boot(self):
+        patched = patch_startup(self.SOURCE)
+
+        self.assertIn("/usr/local/bin/pcp-sendspin-watchdog", patched)
+        self.assertIn("sendspin-watchdog.pid", patched)
+        self.assertEqual(patched.count("pcp-sendspin-watchdog"), 2)
+        self.assertLess(
+            patched.index("if /usr/local/etc/init.d/sendspin boot; then"),
+            patched.index("sendspin-watchdog.pid"),
+        )
+        done_index = patched.index("Done.${NORMAL}")
+        fail_index = patched.index("Failed.${NORMAL}")
+        watchdog_index = patched.index("pcp-sendspin-watchdog")
+        self.assertLess(done_index, watchdog_index)
+        self.assertLess(watchdog_index, fail_index)
+
+    def test_watchdog_launch_is_guarded_by_executability_check(self):
+        patched = patch_startup(self.SOURCE)
+
+        self.assertIn("[ -x /usr/local/bin/pcp-sendspin-watchdog ]", patched)
+        self.assertIn(
+            "Sendspin watchdog is missing", patched
+        )
+
     def test_rejects_reapplying_startup_patch(self):
         with self.assertRaisesRegex(PatchError, "already patched"):
             patch_startup(patch_startup(self.SOURCE))

@@ -12,6 +12,50 @@ SCRIPT = (
 
 
 class SendspinConfigScriptTests(unittest.TestCase):
+    def test_cpp_config_round_trips_values(self):
+        self.run_config("set", "yes", 'Kitchen "Main" \\ DAC', "", "hw:CARD=DAC,DEV=0",
+                        "pcm", "100", "85", "48000", "16")
+        text = (self.state_dir / "sendspin-cli.conf").read_text()
+        self.assertIn('name = Kitchen "Main" \\ DAC\n', text)
+        self.assertIn("server = mdns:\n", text)
+        self.assertIn("output = hw:CARD=DAC,DEV=0\n", text)
+        self.assertIn("max-sample-rate = 48000\n", text)
+        self.assertIn("allow-unpaired = false\n", text)
+        self.assertEqual(self.run_config("get", "output_delay_ms").stdout.strip(), "85")
+        self.assertEqual(self.run_config("get", "name").stdout.strip(), 'Kitchen "Main" \\ DAC')
+        self.assertEqual(self.run_config("get", "server").stdout, "\n")
+        self.assertTrue((self.state_dir / "enabled").exists())
+
+    def test_cpp_validation_preserves_runtime_state(self):
+        player = os.environ.get("CPP_PLAYER")
+        if not player:
+            self.skipTest("explicit isolated C++ runtime required")
+        self.env.pop("SENDSPIN_SKIP_PLAYER_VALIDATION")
+        self.env["SENDSPIN_PLAYER"] = player
+        self.state_dir.mkdir()
+        sentinels = ["cpp-state/state", "player-state/state.json", "security/identity.json", "player.yaml"]
+        for name in sentinels:
+            file = self.state_dir / name
+            file.parent.mkdir(exist_ok=True)
+            file.write_bytes((name + " untouched\n").encode())
+        before = {name: (self.state_dir / name).read_bytes() for name in sentinels}
+        self.run_config("set", "no", "Player", "", "default", "flac", "150", "85", "48000", "16")
+        result = self.run_config("set", "yes", "Bad", "", "null:invalid", "flac", "150", "0", "0", "0", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(before, {name: (self.state_dir / name).read_bytes() for name in sentinels})
+        self.assertEqual(sorted(p.name for p in (self.state_dir / "cpp-state").iterdir()), ["state"])
+        self.assertFalse(list(self.state_dir.glob(".*tmp*")))
+
+    def test_cpp_invalid_save_preserves_config_and_enablement(self):
+        self.run_config("set", "no", "Before", "", "", "flac", "150", "0", "0", "0")
+        config = self.state_dir / "sendspin-cli.conf"
+        before = config.read_bytes()
+        for buffer, delay in (("2001", "0"), ("150", "-1"), ("150", "5001")):
+            result = self.run_config("set", "yes", "After", "", "", "flac", buffer, delay, "0", "0", check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(config.read_bytes(), before)
+            self.assertFalse((self.state_dir / "enabled").exists())
+
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
         self.state_dir = Path(self.tempdir.name) / "sendspin"
@@ -32,7 +76,7 @@ class SendspinConfigScriptTests(unittest.TestCase):
             check=check,
         )
 
-    def test_set_writes_valid_yaml_and_enable_marker(self):
+    def test_set_writes_native_config_and_enable_marker(self):
         result = self.run_config(
             "set",
             "yes",
@@ -41,22 +85,21 @@ class SendspinConfigScriptTests(unittest.TestCase):
             "USB Audio: DAC",
             "flac",
             "200",
-            "-25",
+            "25",
             "48000",
             "16",
         )
 
         self.assertIn("saved", result.stdout.lower())
-        config = (self.state_dir / "player.yaml").read_text()
-        self.assertIn('name: "Kitchen \\"Main\\""', config)
-        self.assertIn('audio_device: "USB Audio: DAC"', config)
-        self.assertNotIn("server:", config)
-        self.assertIn('preferred_codec: "flac"', config)
-        self.assertIn("buffer_ms: 200", config)
-        self.assertIn("static_delay_ms: -25", config)
-        self.assertIn("max_sample_rate: 48000", config)
-        self.assertIn("max_bit_depth: 16", config)
-        self.assertIn("daemon: true", config)
+        config = (self.state_dir / "sendspin-cli.conf").read_text()
+        self.assertIn('name = Kitchen "Main"', config)
+        self.assertIn('output = USB Audio: DAC', config)
+        self.assertIn("server = mdns:", config)
+        self.assertIn('preferred-codec = flac', config)
+        self.assertIn("buffer-ms = 200", config)
+        self.assertIn("output-delay = 25", config)
+        self.assertIn("max-sample-rate = 48000", config)
+        self.assertIn("max-bit-depth = 16", config)
         self.assertTrue((self.state_dir / "enabled").exists())
 
     def test_get_round_trips_saved_values(self):
@@ -67,7 +110,7 @@ class SendspinConfigScriptTests(unittest.TestCase):
         self.assertEqual(self.run_config("get", "audio_device").stdout, "\n")
         self.assertEqual(self.run_config("get", "enabled").stdout.strip(), "no")
 
-    def test_set_preserves_player_managed_client_id(self):
+    def test_set_preserves_legacy_go_identity(self):
         self.state_dir.mkdir(parents=True)
         (self.state_dir / "player.yaml").write_text(
             'name: "Old"\nclient_id: "aa:bb:cc:dd:ee:ff"\n'
@@ -77,11 +120,11 @@ class SendspinConfigScriptTests(unittest.TestCase):
 
         config = (self.state_dir / "player.yaml").read_text()
         self.assertIn('client_id: "aa:bb:cc:dd:ee:ff"', config)
-        self.assertIn('name: "New"', config)
+        self.assertIn('name = New', (self.state_dir / "sendspin-cli.conf").read_text())
 
     def test_invalid_value_does_not_replace_existing_config(self):
         self.run_config("set", "no", "Before", "", "", "flac", "150", "0", "48000", "16")
-        before = (self.state_dir / "player.yaml").read_bytes()
+        before = (self.state_dir / "sendspin-cli.conf").read_bytes()
 
         result = self.run_config(
             "set", "yes", "After", "", "", "invalid", "150", "0", "48000", "16", check=False
@@ -89,7 +132,7 @@ class SendspinConfigScriptTests(unittest.TestCase):
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("codec", result.stderr.lower())
-        self.assertEqual((self.state_dir / "player.yaml").read_bytes(), before)
+        self.assertEqual((self.state_dir / "sendspin-cli.conf").read_bytes(), before)
         self.assertFalse((self.state_dir / "enabled").exists())
 
     def test_rejects_multiline_text_and_out_of_range_numbers(self):
@@ -106,7 +149,7 @@ class SendspinConfigScriptTests(unittest.TestCase):
         self.assertNotEqual(multiline.returncode, 0)
         self.assertNotEqual(oversized_buffer.returncode, 0)
         self.assertNotEqual(control_character.returncode, 0)
-        self.assertFalse((self.state_dir / "player.yaml").exists())
+        self.assertFalse((self.state_dir / "sendspin-cli.conf").exists())
 
     def test_disabling_removes_enable_marker(self):
         self.run_config("set", "yes", "Player", "", "", "flac", "150", "0", "48000", "16")
@@ -133,7 +176,7 @@ class SendspinConfigScriptTests(unittest.TestCase):
 
     def test_player_rejection_does_not_replace_existing_config(self):
         self.run_config("set", "no", "Before", "", "", "flac", "150", "0", "48000", "16")
-        before = (self.state_dir / "player.yaml").read_bytes()
+        before = (self.state_dir / "sendspin-cli.conf").read_bytes()
         validator = Path(self.tempdir.name) / "validator"
         validator.write_text("#!/bin/sh\nexit 1\n")
         validator.chmod(0o755)
@@ -147,28 +190,15 @@ class SendspinConfigScriptTests(unittest.TestCase):
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("rejected", result.stderr)
-        self.assertEqual((self.state_dir / "player.yaml").read_bytes(), before)
+        self.assertEqual((self.state_dir / "sendspin-cli.conf").read_bytes(), before)
 
-    def test_player_validation_drops_to_runtime_account_with_isolated_state(self):
+    def test_player_validation_drops_to_runtime_account_without_state_arguments(self):
         calls = Path(self.tempdir.name) / "validation-calls"
         fake_ssd = Path(self.tempdir.name) / "start-stop-daemon"
         fake_ssd.write_text(
             "#!/bin/sh\n"
             f'printf "%s\\n" "$*" > "{calls}"\n'
-            "state_file=\n"
-            "while [ \"$#\" -gt 0 ]; do\n"
-            "    if [ \"$1\" = --state-file ]; then\n"
-            "        shift\n"
-            "        state_file=$1\n"
-            "        break\n"
-            "    fi\n"
-            "    shift\n"
-            "done\n"
-            "[ -n \"$state_file\" ] || exit 42\n"
-            f'printf "state=%s\\n" "$state_file" >> "{calls}"\n'
-            "printf 'validation-only\\n' > \"$state_file\"\n"
-            'echo "Connecting to ws://127.0.0.1:1/sendspin"\n'
-            "exit 1\n"
+            'case "$*" in *--check-config*) exit 0 ;; *) exit 42 ;; esac\n'
         )
         fake_ssd.chmod(0o755)
         self.state_dir.mkdir()
@@ -182,14 +212,41 @@ class SendspinConfigScriptTests(unittest.TestCase):
 
         self.run_config("set", "no", "Player", "", "", "flac", "150", "0", "48000", "16")
 
-        invocation, state_record = calls.read_text().splitlines()
+        invocation = calls.read_text()
         self.assertIn("-c tc:staff", invocation)
         self.assertIn("--exec /bin/true", invocation)
-        self.assertIn("--state-file", invocation)
-        validation_state = Path(state_record.removeprefix("state="))
+        self.assertIn("--check-config", invocation)
+        self.assertNotIn("--state-dir", invocation)
+        self.assertNotIn("--server", invocation)
         self.assertEqual(persistent_state.read_text(), "persistent-volume-state\n")
-        self.assertFalse(validation_state.exists())
-        self.assertFalse(validation_state.parent.exists())
+        self.assertFalse(list(self.state_dir.glob(".validate*")))
+
+    def test_validation_never_receives_production_state_on_acceptance_or_rejection(self):
+        self.state_dir.mkdir()
+        production = self.state_dir / "cpp-state"
+        production.mkdir()
+        (production / "identity.json").write_text("production-identity")
+        validator = Path(self.tempdir.name) / "validator"
+        record = Path(self.tempdir.name) / "arguments"
+        validator.write_text(
+            "#!/bin/sh\n"
+            f'printf "%s" "$*" > "{record}"\n'
+            'exit "$VALIDATION_REJECT"\n'
+        )
+        validator.chmod(0o755)
+        self.env.pop("SENDSPIN_SKIP_PLAYER_VALIDATION")
+        self.env["SENDSPIN_PLAYER"] = str(validator)
+        for reject in ("0", "1"):
+            with self.subTest(reject=reject):
+                self.env["VALIDATION_REJECT"] = reject
+                result = self.run_config(
+                    "set", "no", "Player", "", "", "flac", "150", "0", "48000", "16", check=False,
+                )
+                self.assertIn("--check-config", record.read_text())
+                self.assertNotIn("--state-dir", record.read_text())
+                self.assertNotIn(str(production), record.read_text())
+                self.assertEqual((production / "identity.json").read_text(), "production-identity")
+                self.assertEqual(result.returncode == 0, reject == "0")
 
 
 if __name__ == "__main__":

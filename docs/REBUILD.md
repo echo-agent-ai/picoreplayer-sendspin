@@ -1,6 +1,90 @@
 # Rebuild procedure
 
-This is the shortest complete path for rebuilding the locally published post-`.5` diagnostics candidate. The existing plain `.5` local publication remains reproducible from its adjacent `*.rebuild-source.tar.gz`; do not rebuild it from this newer checkout.
+## Current C++ candidate
+
+Profile: `pcp-11.1.0-sendspin-cpp-cli-web-updates.3`. Exact CLI, SDK, patches, toolchain,
+dependency archives and runtime TCZ hashes are recorded in
+`pcp_sendspin/build.py`, `pcp_sendspin/cpp_inputs.json` and the output manifest.
+The player builds CLI v1.0.1 with SDK v0.10.0 and the pCP patches.
+The player and ABI 1 compatibility tuple are unchanged from
+[web update 2](BUILD-RECORD-11.1.0-WEB-UPDATES.2.md); `.3` adds online-update controls.
+
+Run `./scripts/test.sh` for the host checks. Seven checks require a loopback-only
+ARM64 container with `CPP_PLAYER` pointing to the production binary, pCP libraries
+and a writable `/work`. The launcher disables Python bytecode writes so imports
+from the bootstrap overlay do not change the rebuild source. Use `python3 -B`
+for individual checks that import those modules. Repeated byte-for-byte builds
+and physical Pi/DAC validation remain separate gates.
+
+### Build from the development tree
+
+Image tools: Python 3.11+, debugfs/e2fsck, squashfs-tools and OpenSSL. Player build:
+ARM64 Docker with the digest-pinned image available, curl, dpkg-deb, patch and
+readelf. Build-local dependencies are extracted, never installed on the host.
+
+```sh
+./scripts/build.sh \
+  --profile pcp-11.1.0-sendspin-cpp-cli-web-updates.3 \
+  --signing-key /absolute/private/path/ed25519.pem \
+  --output-dir build/releases/cpp-web-updates.3/image
+```
+
+For keyless assembly, replace `--signing-key ...` with
+`--signature /absolute/path/to/manifest.sig`. Supply the raw 64-byte Ed25519
+signature, not a PEM, hex or base64 encoding. The builder reconstructs the
+canonical manifest from the runtime and web TCZs and verifies it against
+`config/update-public-key.pem` before publishing. A change to either payload
+or the signed metadata needs a new review and signature.
+
+Pass `--image /absolute/path/to/piCorePlayer11.1.0-64Bit.img.xz` and
+`--sendspin /absolute/path/to/sendspin-cli-linux-arm64-v1.0.1-pcp.1.tar.gz`
+to reuse verified artifacts. Runtime extensions are downloaded into
+`build/cache/cpp-runtime-16/` and SHA-256 checked on every use. Stock ALSA,
+OpenSSL and CA certificate extensions are reused only after hash verification.
+
+### Rebuild with the pinned image toolchain
+
+Extract the supplied rebuild-source bundle into an empty directory with the
+strict validator, or use the matching checkout. Obtain the source SHA-256 from
+the trusted accompanying `SHA256SUMS`. The wrapper verifies a private copy,
+binds its own bytes and the validator to the bundle, caches hash-pinned runtime
+packages, then builds with container networking disabled:
+
+```sh
+./scripts/build-image-clean-room-web-updates.sh \
+  /absolute/path/to/piCorePlayer11.1.0-sendspin-cpp-cli-v1.0.1-pcp.1-web-updates.3-arm64.rebuild-source.tar.gz \
+  SOURCE_SHA256_FROM_TRUSTED_CHECKSUMS \
+  /absolute/path/to/piCorePlayer11.1.0-64Bit.img.xz \
+  /absolute/path/to/sendspin-cli-linux-arm64-v1.0.1-pcp.1.tar.gz \
+  /absolute/path/to/new-output \
+  --signature /absolute/path/to/manifest.sig
+```
+
+`--print-inputs` reports the exact Python container and squashfs-tools archive.
+`PCP_CPP_RUNTIME_CACHE` may select an existing cache root. Downloads happen
+before entering the isolated image build. No root or loop mounts are needed.
+The manifest freezes/rechecks source/tool identities and includes every pinned
+runtime package, not just the player archive.
+
+For local signing only, replace the final two arguments with `--signing-key`
+and an existing private key path. The historical positional key argument also
+works. The key must match `config/update-public-key.pem`; the wrapper mounts
+the selected input read-only outside source and output. A detached build never
+mounts a private key. An ordinary build never creates one.
+Earlier C++ image profiles require their matching archived sources and wrapper.
+
+Output set (prefix `piCorePlayer11.1.0-sendspin-cpp-cli-v1.0.1-pcp.1-web-updates.3-arm64`):
+`.img.xz`, `.pcpsu`, `.manifest.json`, `.rebuild-source.tar.gz` and `SHA256SUMS`.
+Run `sha256sum -c SHA256SUMS` in that output directory. The source bundle excludes
+generated credentials, caches, tests and documentation; it includes the complete
+image/player build closure. Rebuild-tooling reproducibility is not a claim that
+the first C++ candidate has undergone repeated clean-room byte comparisons.
+
+## Historical diagnostics image procedure
+
+The following instructions describe the earlier Go `.5-diagnostics.1` artifacts
+and apply only to their matching historical source bundle. Their full-suite and
+repeat-build instructions do not apply to the current first-C++-image task.
 
 ## 1. Inputs and profile
 

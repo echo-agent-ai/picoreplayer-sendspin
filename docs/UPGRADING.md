@@ -13,6 +13,13 @@ For each upstream artifact, record:
 - upstream Git tag and commit for Sendspin;
 - file size.
 
+Include the deployed server in the tuple: exact Music Assistant version,
+release channel and its provider's aiosendspin pin. Check the provider manifest
+at the immutable release revision. Run the bounded encrypted journey against
+that version; a newer reference server passing after the deployed version fails
+is evidence of a different supported tuple, not a fix for the deployed server.
+Record discovery, handshake, pairing and playback outcomes separately.
+
 Add a new explicit release profile. Do not overwrite the old profile until the new image passes structural and hardware validation.
 
 ## 2. Inspect the new piCorePlayer image without root

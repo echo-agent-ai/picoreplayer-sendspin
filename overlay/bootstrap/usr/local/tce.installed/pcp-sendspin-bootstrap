@@ -1,0 +1,5 @@
+#!/bin/sh
+# process_gz runs this before tce-bootload mounts or links either release TCZ.
+if ! /usr/local/bin/pcp-sendspin-update boot-select >/dev/null; then
+    echo "Sendspin boot selection failed; use /cgi-bin/sendspin-update.cgi" >&2
+fi
