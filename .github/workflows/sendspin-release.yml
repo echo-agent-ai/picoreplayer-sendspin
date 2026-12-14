@@ -1,0 +1,203 @@
+name: Sendspin device release
+
+'on':
+  schedule:
+    - cron: '37 5 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Trial never requests production approval
+        type: choice
+        options: [trial, discover, revision]
+        default: trial
+        required: true
+      revision:
+        description: New web-updates number (revision mode only)
+        type: string
+
+concurrency:
+  group: sendspin-production-release
+  cancel-in-progress: false
+
+permissions: {}
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  candidate:
+    if: github.repository == 'echo-agent-ai/picoreplayer-sendspin' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.prepare.outputs.release }}
+      digest: ${{ steps.prepare.outputs.digest }}
+      id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with: {persist-credentials: false}
+      - name: Pinned ARM64 toolchains and image inspection tools
+        run: |
+          test "$(uname -m)" = aarch64
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mtools cpio squashfs-tools e2fsprogs
+          docker pull golang@sha256:ea341baa9bd5ba6784f6d7161ace70544349a6242d54d34a0fbfd2c4d51c9d58
+          docker pull python@sha256:b4932937ea279bd16ddec18a0032569086dc5572512097c9670f559729be8b0c
+      - name: Resolve release and patch provenance
+        env:
+          MODE: ${{ inputs.mode || 'discover' }}
+          REVISION: ${{ inputs.revision }}
+        run: |
+          args=(--mode "$MODE" --output "$RUNNER_TEMP/discovery")
+          if [[ -n "$REVISION" ]]; then args+=(--revision "$REVISION"); fi
+          python3 -B -m pcp_sendspin.release_candidate "${args[@]}"
+      - id: prepare
+        name: Build, inspect and exercise the candidate without production credentials
+        run: |
+          python3 -IB scripts/release.py prepare --discovery "$RUNNER_TEMP/discovery" \
+            --commit "$GITHUB_SHA" --cache "$RUNNER_TEMP/cache" --work "$RUNNER_TEMP/trial" \
+            --output "$RUNNER_TEMP/candidate"
+      - id: upload
+        if: steps.prepare.outputs.release != '' && inputs.mode != 'trial'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/candidate/manifest.txt
+            ${{ runner.temp }}/candidate/runtime.tcz
+            ${{ runner.temp }}/candidate/web.tcz
+            ${{ runner.temp }}/candidate/source.tar.gz
+            ${{ runner.temp }}/candidate/player.tar.gz
+            ${{ runner.temp }}/candidate/candidate.json
+            ${{ runner.temp }}/candidate/review.json
+          if-no-files-found: error
+          retention-days: 7
+      - if: steps.upload.outputs.artifact-id != ''
+        env:
+          CANDIDATE_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARCHIVE_SHA: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          printf '\nImmutable candidate artifact: `%s`\n\nGitHub archive SHA-256: `%s`\n' \
+            "$CANDIDATE_ID" "$ARCHIVE_SHA" >> "$GITHUB_STEP_SUMMARY"
+  sign:
+    needs: candidate
+    if: >-
+      github.repository == 'echo-agent-ai/picoreplayer-sendspin' && github.ref == 'refs/heads/main' &&
+      github.ref_protected && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      inputs.mode != 'trial' && needs.candidate.outputs.id != '' && needs.candidate.outputs.release != ''
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/reviewed
+      - name: Verify the approval and sign only the canonical manifest
+        env:
+          SIGNING_PEM: ${{ secrets.SENDSPIN_ED25519_PEM }}
+          APPROVED_DIGEST: ${{ needs.candidate.outputs.digest }}
+          RELEASE: ${{ needs.candidate.outputs.release }}
+        run: |
+          set +x
+          printf '%s\n' "$SIGNING_PEM" | env -u SIGNING_PEM python3 -IB scripts/release.py sign \
+            --candidate "$RUNNER_TEMP/reviewed" --digest "$APPROVED_DIGEST" \
+            --release "$RELEASE" --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/signature"
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: signature-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/signature/manifest.sig
+            ${{ runner.temp }}/signature/binding.json
+          if-no-files-found: error
+          retention-days: 7
+  assemble:
+    needs: [candidate, sign]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.verify.outputs.assets_digest }}
+      id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/candidate
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.sign.outputs.id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/signature
+      - name: Install inspection tools and fetch pinned image builder
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mtools cpio squashfs-tools e2fsprogs
+          docker pull python@sha256:b4932937ea279bd16ddec18a0032569086dc5572512097c9670f559729be8b0c
+      - id: verify
+        name: Rebuild without the private key and independently inspect the final image
+        env:
+          APPROVED_DIGEST: ${{ needs.candidate.outputs.digest }}
+          RELEASE: ${{ needs.candidate.outputs.release }}
+        run: |
+          python3 -IB scripts/release.py assemble --candidate "$RUNNER_TEMP/candidate" \
+            --signature-dir "$RUNNER_TEMP/signature" --digest "$APPROVED_DIGEST" --release "$RELEASE" \
+            --commit "$GITHUB_SHA" --cache "$RUNNER_TEMP/cache" --work "$RUNNER_TEMP/assembly" \
+            --output "$RUNNER_TEMP/public"
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: public-assets-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/public/*.pcpsu
+            ${{ runner.temp }}/public/*.manifest.json
+            ${{ runner.temp }}/public/*.rebuild-source.tar.gz
+            ${{ runner.temp }}/public/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: [candidate, assemble]
+    if: github.repository == 'echo-agent-ai/picoreplayer-sendspin' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.assemble.outputs.id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/public
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/reviewed
+      - name: Create a fresh draft, download and verify every asset, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_DIGEST: ${{ needs.assemble.outputs.digest }}
+          APPROVED_DIGEST: ${{ needs.candidate.outputs.digest }}
+          RELEASE: ${{ needs.candidate.outputs.release }}
+        run: |
+          python3 -IB scripts/release.py publish --assets "$RUNNER_TEMP/public" \
+            --candidate "$RUNNER_TEMP/reviewed" --approved-digest "$APPROVED_DIGEST" \
+            --release "$RELEASE" --digest "$ASSET_DIGEST" --commit "$GITHUB_SHA"

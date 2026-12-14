@@ -3,15 +3,24 @@
 set -eu
 
 STATE_DIR="${SENDSPIN_STATE_DIR:-/etc/sysconfig/tcedir/sendspin}"
-CONFIG="$STATE_DIR/player.yaml"
+CONFIG="$STATE_DIR/sendspin-cli.conf"
 ENABLED_FILE="$STATE_DIR/enabled"
-PLAYER_STATE="${SENDSPIN_PLAYER_STATE:-$STATE_DIR/player-state/state.json}"
-DAEMON="${SENDSPIN_DAEMON:-/usr/local/bin/sendspin-player}"
+CPP_STATE="$STATE_DIR/cpp-state"
+CONTROL_DIR="${SENDSPIN_CONTROL_DIR:-/var/run/pcp-sendspin}"
+CONTROL_SOCKET="$CONTROL_DIR/control.sock"
+DAEMON="${SENDSPIN_DAEMON:-/usr/local/bin/sendspin-cli}"
+CONFIG_TOOL="${SENDSPIN_CONFIG_TOOL:-/usr/local/bin/pcp-sendspin-config}"
+DEVICE_ADAPTER="${SENDSPIN_DEVICE_ADAPTER:-/usr/local/share/pcp-sendspin/devices.awk}"
+MDNS_INIT="${SENDSPIN_MDNS_INIT:-/usr/local/etc/init.d/avahi}"
+DBUS_INIT="${SENDSPIN_DBUS_INIT:-/usr/local/etc/init.d/dbus}"
+AVAHI_CONFIG="${SENDSPIN_AVAHI_CONFIG:-/usr/local/etc/avahi/avahi-daemon.conf}"
 RUNNER="${SENDSPIN_RUNNER:-/usr/local/bin/pcp-sendspin-run}"
 ALSA_HINT_TOOL="${SENDSPIN_ALSA_HINT_TOOL:-/usr/local/bin/pcp-sendspin-alsa-hint}"
 PCP_CONFIG="${SENDSPIN_PCP_CONFIG:-/usr/local/etc/pcp/pcp.cfg}"
 SQUEEZELITE_PIDFILE="${SENDSPIN_SQUEEZELITE_PIDFILE:-/var/run/squeezelite.pid}"
 PIDFILE="${SENDSPIN_PIDFILE:-/var/run/sendspin-player.pid}"
+STOP_MARKER="${SENDSPIN_STOP_MARKER:-/var/run/sendspin-player.stopped}"
+GIVEUP_MARKER="${SENDSPIN_WATCHDOG_GIVEUP_MARKER:-/var/run/sendspin-watchdog.gave-up}"
 LOGFILE="${SENDSPIN_LOGFILE:-/var/log/sendspin-player.log}"
 START_STOP_DAEMON="${SENDSPIN_START_STOP_DAEMON:-start-stop-daemon}"
 RUN_AS="${SENDSPIN_RUN_AS-tc:staff}"
@@ -23,6 +32,14 @@ DEVICE_LIST_LOCK="${SENDSPIN_DEVICE_LIST_LOCK:-/var/run/sendspin-device-list.loc
 DEVICE_LIST_TIMEOUT="${SENDSPIN_DEVICE_LIST_TIMEOUT:-10}"
 DEVICE_LIST_KILL_AFTER="${SENDSPIN_DEVICE_LIST_KILL_AFTER:-2}"
 TIMEOUT="${SENDSPIN_TIMEOUT_COMMAND:-timeout}"
+SECURITY_PIDFILE="${SENDSPIN_SECURITY_PIDFILE:-/var/run/sendspin-security.pid}"
+SECURITY_LOCK="${SENDSPIN_SECURITY_LOCK:-/var/run/sendspin-security.lock}"
+SECURITY_TIMEOUT="${SENDSPIN_SECURITY_TIMEOUT:-10}"
+SECURITY_KILL_AFTER="${SENDSPIN_SECURITY_KILL_AFTER:-2}"
+OPERATION_LOCK_HELD=no
+SECURITY_RESTART=no
+SECURITY_TIMEOUT_PID=""
+SECURITY_STOP_MARKER=no
 export SENDSPIN_STATE_DIR="$STATE_DIR"
 export SENDSPIN_DAEMON="$DAEMON"
 export SENDSPIN_LOGFILE="$LOGFILE"
@@ -35,6 +52,32 @@ fail() {
 
 require_run_as() {
     [ -n "$RUN_AS" ] || fail "Sendspin service account must not be empty"
+}
+
+release_operation_lock() {
+    if [ "$OPERATION_LOCK_HELD" = yes ]; then
+        rm -f "$SECURITY_LOCK/output" "$SECURITY_LOCK/status"
+        rmdir "$SECURITY_LOCK" 2>/dev/null || true
+        OPERATION_LOCK_HELD=no
+    fi
+}
+
+set_operation_cleanup() {
+    trap release_operation_lock EXIT
+    # Restoration itself runs inside EXIT handling, so signals must release
+    # explicitly: an EXIT trap rearmed from that handler will not run again.
+    trap 'release_operation_lock; exit 129' HUP
+    trap 'release_operation_lock; exit 130' INT
+    trap 'release_operation_lock; exit 143' TERM
+}
+
+acquire_operation_lock() {
+    # Ownership is local to this invocation, including internal stop/start calls.
+    [ "$OPERATION_LOCK_HELD" = no ] || return 0
+    umask 077
+    mkdir "$SECURITY_LOCK" 2>/dev/null || fail "service operation is already in progress"
+    OPERATION_LOCK_HELD=yes
+    set_operation_cleanup
 }
 
 pidfile_running() {
@@ -72,8 +115,6 @@ squeezelite_active() {
 prepare_runtime_files() {
     require_run_as
     mkdir -p "$(dirname "$LOGFILE")"
-    mkdir -p "$(dirname "$PLAYER_STATE")"
-    chmod 750 "$(dirname "$PLAYER_STATE")"
     if [ -f "$LOGFILE" ]; then
         log_size=$(wc -c < "$LOGFILE" | tr -d ' ')
         if [ "$log_size" -gt "$LOG_MAX_BYTES" ]; then
@@ -81,15 +122,29 @@ prepare_runtime_files() {
         fi
     fi
     : >> "$LOGFILE"
-    "$CHOWN" "$RUN_AS" "$CONFIG" "$LOGFILE" "$(dirname "$PLAYER_STATE")"
-    [ ! -e "$PLAYER_STATE" ] || "$CHOWN" "$RUN_AS" "$PLAYER_STATE"
-    [ ! -e "$PLAYER_STATE.pending" ] || "$CHOWN" "$RUN_AS" "$PLAYER_STATE.pending"
+    "$CHOWN" "$RUN_AS" "$CONFIG" "$LOGFILE"
+    prepare_cpp_state
+    [ ! -L "$CONTROL_DIR" ] || fail "control directory must not be a symbolic link"
+    mkdir -p "$CONTROL_DIR"
+    chmod 700 "$CONTROL_DIR"
+    "$CHOWN" "$RUN_AS" "$CONTROL_DIR"
+    rm -f "$CONTROL_SOCKET"
+}
+
+prepare_cpp_state() {
+    require_run_as
+    [ ! -L "$CPP_STATE" ] || fail "C++ state directory must not be a symbolic link"
+    umask 077
+    mkdir -p "$CPP_STATE"
+    chmod 700 "$CPP_STATE"
+    "$CHOWN" "$RUN_AS" "$CPP_STATE" "$CONFIG"
 }
 
 launch_player() {
     require_run_as
     "$START_STOP_DAEMON" --start --quiet -b -m -p "$PIDFILE" -c "$RUN_AS" \
-        --exec "$RUNNER" -- --config "$CONFIG" --state-file "$PLAYER_STATE"
+        --exec "$RUNNER" -- --config "$CONFIG" --state-dir "$CPP_STATE" \
+        --control-socket "$CONTROL_SOCKET" --logfile "$LOGFILE"
 }
 
 prepare_alsa() {
@@ -99,8 +154,28 @@ prepare_alsa() {
     fi
 }
 
+prepare_mdns() (
+    umask 022
+    # The pinned package's 15-FD default aborts daemonized IPv4/IPv6 startup.
+    if [ -f "$AVAHI_CONFIG" ] && grep -q '^rlimit-nofile=15$' "$AVAHI_CONFIG"; then
+        avahi_temporary=$(mktemp "$(dirname "$AVAHI_CONFIG")/.avahi-sendspin.XXXXXX")
+        if ! sed 's/^rlimit-nofile=15$/rlimit-nofile=64/' "$AVAHI_CONFIG" > "$avahi_temporary"; then
+            rm -f "$avahi_temporary"
+            fail "could not configure Avahi file descriptor limit"
+        fi
+        chmod 644 "$avahi_temporary"
+        mv -f "$avahi_temporary" "$AVAHI_CONFIG"
+    fi
+    [ -x "$DBUS_INIT" ] || fail "D-Bus service is missing: $DBUS_INIT"
+    "$DBUS_INIT" start || fail "D-Bus could not start"
+    [ -x "$MDNS_INIT" ] || fail "Avahi service is missing: $MDNS_INIT"
+    "$MDNS_INIT" start || fail "Avahi/D-Bus could not start"
+)
+
 start_player() {
+    acquire_operation_lock
     [ -f "$ENABLED_FILE" ] || fail "Sendspin is disabled in the web interface"
+    rm -f "$STOP_MARKER" "$GIVEUP_MARKER"
     [ -x "$DAEMON" ] || fail "Sendspin binary is missing or not executable: $DAEMON"
     [ -x "$RUNNER" ] || fail "Sendspin runner is missing or not executable: $RUNNER"
     [ -s "$CONFIG" ] || fail "Sendspin configuration is missing: $CONFIG"
@@ -114,6 +189,7 @@ start_player() {
     rm -f "$PIDFILE"
     prepare_runtime_files
     prepare_alsa
+    prepare_mdns
     echo "Starting Sendspin..."
     launch_player
     [ "$START_WAIT" = 0 ] || sleep "$START_WAIT"
@@ -125,6 +201,7 @@ start_player() {
 
 cleanup_device_list() {
     rm -f "$DEVICE_LIST_PIDFILE"
+    rm -f "$DEVICE_LIST_LOCK/output"
     rmdir "$DEVICE_LIST_LOCK" 2>/dev/null || true
 }
 
@@ -148,6 +225,7 @@ abort_device_list() {
 list_devices() {
     [ -x "$DAEMON" ] || fail "Sendspin binary is missing or not executable: $DAEMON"
     require_run_as
+    umask 077
     if ! mkdir "$DEVICE_LIST_LOCK" 2>/dev/null; then
         fail "audio-device enumeration is already in progress"
     fi
@@ -160,18 +238,24 @@ list_devices() {
     status=0
     "$TIMEOUT" -k "$DEVICE_LIST_KILL_AFTER" "$DEVICE_LIST_TIMEOUT" \
         "$START_STOP_DAEMON" --start --quiet -m -p "$DEVICE_LIST_PIDFILE" -c "$RUN_AS" \
-        --exec "$DAEMON" -- --list-audio-devices --list-audio-devices-format url-tsv &
+        --exec "$DAEMON" -- -l > "$DEVICE_LIST_LOCK/output" &
     DEVICE_LIST_TIMEOUT_PID=$!
     wait "$DEVICE_LIST_TIMEOUT_PID" || status=$?
     DEVICE_LIST_TIMEOUT_PID=""
+    if [ "$status" -eq 0 ]; then
+        LC_ALL=C awk -f "$DEVICE_ADAPTER" "$DEVICE_LIST_LOCK/output" || status=$?
+    fi
     cleanup_device_list
     trap - EXIT HUP INT TERM
     return "$status"
 }
 
 stop_player() {
+    acquire_operation_lock
+    : > "$STOP_MARKER"
     if ! is_running; then
         rm -f "$PIDFILE"
+        rm -f "$CONTROL_SOCKET"
         echo "Sendspin is not running."
         return 0
     fi
@@ -194,13 +278,175 @@ stop_player() {
         fail "Sendspin is still running; preserving $PIDFILE for diagnosis"
     fi
     rm -f "$PIDFILE"
+    rm -f "$CONTROL_SOCKET"
+}
+
+finish_security_command() {
+    security_exit=$?
+    set_operation_cleanup
+    rm -f "$SECURITY_PIDFILE"
+    if [ "$SECURITY_RESTART" = yes ]; then
+        # Only the owning invocation releases the lock, not the restore subshell.
+        if ! (trap - EXIT; start_player) >/dev/null 2>&1; then
+            echo "sendspin: could not restore the previously running service" >&2
+            security_exit=1
+        fi
+    elif [ "$SECURITY_STOP_MARKER" = no ]; then
+        rm -f "$STOP_MARKER"
+    fi
+    release_operation_lock
+    exit "$security_exit"
+}
+
+abort_security_command() {
+    trap - HUP INT TERM
+    if [ -s "$SECURITY_PIDFILE" ]; then
+        "$START_STOP_DAEMON" --stop --quiet -s KILL -p "$SECURITY_PIDFILE" -x "$DAEMON" 2>/dev/null || true
+    fi
+    [ -z "$SECURITY_TIMEOUT_PID" ] || wait "$SECURITY_TIMEOUT_PID" 2>/dev/null || true
+    exit "$1"
+}
+
+security_command() {
+    security_action=$1
+    require_run_as
+    [ -x "$DAEMON" ] || fail "Sendspin binary is missing or not executable: $DAEMON"
+    if [ "$security_action" = status ] && [ ! -d "$CPP_STATE" ]; then
+        policy=$(sed -n 's/^allow-unpaired[[:space:]]*=[[:space:]]*//p' "$CONFIG" 2>/dev/null || true)
+        printf 'client_id=uninitialized\npaired=no\nallow_unpaired=%s\n' "$( [ "$policy" = true ] && echo yes || echo no )"
+        return 0
+    fi
+    acquire_operation_lock
+    trap finish_security_command EXIT
+    trap 'abort_security_command 129' HUP
+    trap 'abort_security_command 130' INT
+    trap 'abort_security_command 143' TERM
+    rm -f "$SECURITY_PIDFILE"
+    [ ! -f "$STOP_MARKER" ] || SECURITY_STOP_MARKER=yes
+    case "$security_action" in
+        reset-pairings|require-pairing|allow-unpaired)
+            if is_running; then
+                SECURITY_RESTART=yes
+                stop_player >/dev/null
+            fi
+            ;;
+    esac
+    case "$security_action" in
+        require-pairing|allow-unpaired)
+            "$CONFIG_TOOL" set-policy "$security_action"
+            exit $?
+            ;;
+        pairing-token)
+            if is_running; then
+                set -- pair-token --control-socket "$CONTROL_SOCKET"
+            else
+                prepare_cpp_state
+                set -- --offline-action token
+            fi
+            ;;
+        pairing-code|pairing-status)
+            if ! is_running; then
+                if [ "$security_action" = pairing-status ]; then
+                    printf '{"state":"stopped","code":"","trust":"unknown"}\n'
+                    exit 0
+                fi
+                echo "sendspin: Player is stopped; start it before requesting a pairing code." >&2
+                exit 3
+            fi
+            set -- status --control-socket "$CONTROL_SOCKET"
+            ;;
+        reset-pairings)
+            [ -d "$CPP_STATE" ] || { echo "No pairing records to reset."; exit 0; }
+            prepare_cpp_state
+            set -- --offline-action reset
+            ;;
+        status) set -- --offline-action status ;;
+    esac
+    security_output="$SECURITY_LOCK/output"
+    # Capture the whole result so a failed action cannot release a partial token.
+    if [ "$security_action" = status ]; then
+        security_output="$SECURITY_LOCK/status"
+    fi
+    security_status=0
+    "$TIMEOUT" -k "$SECURITY_KILL_AFTER" "$SECURITY_TIMEOUT" \
+        "$START_STOP_DAEMON" --start --quiet -m -p "$SECURITY_PIDFILE" -c "$RUN_AS" \
+        --exec "$DAEMON" -- "$@" --config "$CONFIG" --state-dir "$CPP_STATE" > "$security_output" 2>/dev/null &
+    SECURITY_TIMEOUT_PID=$!
+    wait "$SECURITY_TIMEOUT_PID" || security_status=$?
+    SECURITY_TIMEOUT_PID=""
+    if [ "$security_status" -eq 0 ]; then
+        if [ "$security_action" = status ]; then
+            sed -n -e '/^client_id=/p' -e 's/^paired=true$/paired=yes/p' \
+                -e 's/^paired=false$/paired=no/p' -e 's/^require_pairing=true$/allow_unpaired=no/p' \
+                -e 's/^require_pairing=false$/allow_unpaired=yes/p' "$security_output"
+        elif [ "$security_action" = pairing-status ]; then
+            [ "$(wc -c < "$security_output")" -le 16384 ] || fail "player status exceeds snapshot limit"
+            # Only complete upstream-shaped fields enter this small JSON schema.
+            # Duplicate/missing/conflicting fields cannot produce a partial code.
+            awk '
+                /^trust: / { trust_count++; trust = substr($0, 8) }
+                /^pairing: / { pairing_count++; pairing = substr($0, 10) }
+                /^pairing code: / { code_count++; code = substr($0, 15) }
+                END {
+                    if (trust_count != 1 || pairing_count != 1 || code_count > 1) exit 1
+                    if (trust == "not connected") trust = "unknown"
+                    if (trust != "paired" && trust != "unpaired" && trust != "unknown") exit 1
+                    if (code_count && (length(code) != 6 || code !~ /^[0-9]+$/)) exit 1
+                    if (pairing == "none") {
+                        if (code_count) exit 1
+                        state = trust == "paired" ? "paired" : "idle"
+                    } else if (pairing ~ /^in progress with .+$/) {
+                        state = "active"
+                    } else exit 1
+                    printf "{\"state\":\"%s\",\"code\":\"%s\",\"trust\":\"%s\"}\n", state, code, trust
+                }
+            ' "$security_output" || fail "player returned an invalid pairing snapshot"
+        elif [ "$security_action" = pairing-code ]; then
+            pairing_code=$(sed -n 's/^pairing code: //p' "$security_output")
+            case "$pairing_code" in
+                '') ;;
+                [0-9][0-9][0-9][0-9][0-9][0-9]) printf '%s\n' "$pairing_code" ;;
+                *) fail "player returned an invalid pairing code" ;;
+            esac
+        else
+            cat "$security_output"
+        fi
+    fi
+    rm -f "$security_output"
+    exit "$security_status"
+}
+
+player_status() {
+    is_running || { echo "Player is stopped."; return 0; }
+    query_pid="$CONTROL_DIR/query.$$.pid"
+    trap 'rm -f "$query_pid"' EXIT HUP INT TERM
+    "$TIMEOUT" -k 1 3 "$START_STOP_DAEMON" --start --quiet -m -p "$query_pid" -c "$RUN_AS" \
+        --exec "$DAEMON" -- status --config "$CONFIG" --control-socket "$CONTROL_SOCKET" 2>/dev/null |
+        sed -n -e '/^state:/p' -e '/^stream:/p' -e '/^trust:/p' -e '/^player volume:/p' -e '/^output delay:/p'
 }
 
 case "${1:-}" in
     prepare)
         prepare_alsa
         ;;
+    precheck)
+        precheck_status=0
+        if [ ! -f "$ENABLED_FILE" ]; then
+            echo "Sendspin is disabled"
+            precheck_status=1
+        fi
+        if squeezelite_active; then
+            echo "Squeezelite is enabled or still running"
+            precheck_status=1
+        fi
+        if [ ! -s "$CONFIG" ]; then
+            echo "Sendspin configuration is missing"
+            precheck_status=1
+        fi
+        exit "$precheck_status"
+        ;;
     boot)
+        acquire_operation_lock
         if [ ! -f "$ENABLED_FILE" ]; then
             echo "Sendspin is disabled."
             exit 0
@@ -220,15 +466,30 @@ case "${1:-}" in
     status)
         if is_running; then
             echo "Sendspin is running. PID=$(cat "$PIDFILE")"
+            if [ -f "$GIVEUP_MARKER" ]; then
+                echo "The watchdog previously gave up after repeated restart failures."
+            fi
             exit 0
         fi
         echo "Sendspin is not running."
+        if [ -f "$GIVEUP_MARKER" ]; then
+            echo "The watchdog gave up after repeated restart failures; press Start in the web interface or reboot to retry."
+        fi
         exit 1
         ;;
     devices)
         list_devices
         ;;
+    security-status)
+        security_command status
+        ;;
+    player-status)
+        player_status
+        ;;
+    pairing-token|pairing-code|pairing-status|reset-pairings|require-pairing|allow-unpaired)
+        security_command "$1"
+        ;;
     *)
-        fail "usage: $0 {prepare|boot|start|stop|restart|status|devices}"
+        fail "usage: $0 {prepare|precheck|boot|start|stop|restart|status|player-status|devices|security-status|pairing-token|pairing-code|pairing-status|reset-pairings|require-pairing|allow-unpaired}"
         ;;
 esac

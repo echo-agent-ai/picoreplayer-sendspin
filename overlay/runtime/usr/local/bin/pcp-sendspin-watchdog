@@ -1,0 +1,93 @@
+#!/bin/sh
+
+set -u
+
+SERVICE="${SENDSPIN_SERVICE:-/usr/local/etc/init.d/sendspin}"
+STATE_DIR="${SENDSPIN_STATE_DIR:-/etc/sysconfig/tcedir/sendspin}"
+ENABLED_FILE="$STATE_DIR/enabled"
+STOP_MARKER="${SENDSPIN_STOP_MARKER:-/var/run/sendspin-player.stopped}"
+GIVEUP_MARKER="${SENDSPIN_WATCHDOG_GIVEUP_MARKER:-/var/run/sendspin-watchdog.gave-up}"
+STATE_FILE="${SENDSPIN_WATCHDOG_STATE_FILE:-/var/run/sendspin-watchdog.state}"
+LOGFILE="${SENDSPIN_LOGFILE:-/var/log/sendspin-player.log}"
+INTERVAL="${SENDSPIN_WATCHDOG_INTERVAL:-15}"
+MAX_FAILURES="${SENDSPIN_WATCHDOG_MAX_FAILURES:-5}"
+BACKOFF_BASE="${SENDSPIN_WATCHDOG_BACKOFF_BASE:-30}"
+SLEEP="${SENDSPIN_SLEEP_COMMAND:-sleep}"
+MAX_TICKS="${SENDSPIN_WATCHDOG_TICKS:-0}"
+
+log() {
+    echo "sendspin-watchdog: $*" >> "$LOGFILE" 2>/dev/null || true
+}
+
+write_state() {
+    printf 'attempts=%s\nfailures=%s\nlast_event=%s\nlast_outcome=%s\n' \
+        "$attempts" "$failures" \
+        "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)" "$1" \
+        > "$STATE_FILE" 2>/dev/null || true
+}
+
+[ -x "$SERVICE" ] || exit 1
+
+tick=0
+attempts=0
+failures=0
+last_skip=""
+
+while :; do
+    tick=$((tick + 1))
+    if [ "$MAX_TICKS" -gt 0 ] && [ "$tick" -gt "$MAX_TICKS" ]; then
+        exit 0
+    fi
+    if [ ! -f "$ENABLED_FILE" ]; then
+        exit 0
+    fi
+    action="watch"
+    if [ -f "$STOP_MARKER" ]; then
+        action="skip"
+        reason="stopped manually; the watchdog will not restart until Sendspin is started"
+    else
+        precheck_status=0
+        reason=$("$SERVICE" precheck 2>/dev/null) || precheck_status=$?
+        if [ "$precheck_status" -ne 0 ]; then
+            action="skip"
+            reason=$(printf '%s' "$reason" | head -n 1)
+            [ -n "$reason" ] || reason="precheck failed"
+        fi
+    fi
+    if [ "$action" = "skip" ]; then
+        if [ "$reason" != "$last_skip" ]; then
+            log "$reason"
+            last_skip="$reason"
+        fi
+        "$SLEEP" "$INTERVAL"
+        continue
+    fi
+    last_skip=""
+    if "$SERVICE" status >/dev/null 2>&1; then
+        failures=0
+        rm -f "$GIVEUP_MARKER" 2>/dev/null || true
+    elif "$SERVICE" start >/dev/null 2>&1 && "$SERVICE" status >/dev/null 2>&1; then
+        attempts=$((attempts + 1))
+        if [ "$failures" -gt 0 ]; then
+            log "player recovered after $failures failed restart attempts"
+        fi
+        failures=0
+        rm -f "$GIVEUP_MARKER" 2>/dev/null || true
+        write_state "recovered"
+    else
+        attempts=$((attempts + 1))
+        failures=$((failures + 1))
+        if [ "$failures" -ge "$MAX_FAILURES" ]; then
+            true > "$GIVEUP_MARKER" 2>/dev/null || true
+            write_state "gaveup"
+            log "giving up after $failures consecutive failed restarts; press Start in the web interface or reboot to retry"
+            exit 1
+        fi
+        wait_seconds=$((BACKOFF_BASE << (failures - 1)))
+        log "player is not running; restart attempt $failures failed; retrying in ${wait_seconds}s"
+        write_state "failed"
+        "$SLEEP" "$wait_seconds"
+        continue
+    fi
+    "$SLEEP" "$INTERVAL"
+done

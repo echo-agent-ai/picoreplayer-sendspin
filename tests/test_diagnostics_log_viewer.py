@@ -7,7 +7,7 @@ import unittest
 
 
 PROJECT = Path(__file__).resolve().parents[1]
-VIEWER = PROJECT / "overlay/www/usr/local/bin/pcp-sendspin-log-view"
+VIEWER = PROJECT / "overlay/bootstrap/usr/local/bin/pcp-sendspin-log-view"
 
 
 class DiagnosticsLogViewerTests(unittest.TestCase):

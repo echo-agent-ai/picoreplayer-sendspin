@@ -1,0 +1,327 @@
+{
+  "appliance_version": "v1.0.1-pcp.1",
+  "cli_revision": "ee76f35f851a468e9eae01f22354a38a98d85129",
+  "sdk_revision": "a10289a838a0c3e777efdd73b8ad19506b8f2bc9",
+  "upstream_release_label": "v1.0.1",
+  "sdk_tag": "v0.10.0",
+  "builder_image": "golang@sha256:ea341baa9bd5ba6784f6d7161ace70544349a6242d54d34a0fbfd2c4d51c9d58",
+  "compiler": "GCC 12.2.0 / C++20, from digest-pinned ARM64 container",
+  "inputs": [
+    {
+      "name": "cli",
+      "kind": "source",
+      "revision": "ee76f35f851a468e9eae01f22354a38a98d85129",
+      "url": "https://codeload.github.com/Sendspin/sendspin-cpp-cli/tar.gz/ee76f35f851a468e9eae01f22354a38a98d85129",
+      "sha256": "f087dc5495b97369bf9bafdedf72706173138d7a074e49edf483705a07f22eb6"
+    },
+    {
+      "name": "sdk",
+      "kind": "source",
+      "revision": "a10289a838a0c3e777efdd73b8ad19506b8f2bc9",
+      "url": "https://codeload.github.com/Sendspin/sendspin-cpp/tar.gz/a10289a838a0c3e777efdd73b8ad19506b8f2bc9",
+      "sha256": "bdac29b53be1dc68c030df152de4fc2ee37910407b83858808862a0bb14051bd"
+    },
+    {
+      "name": "arduinojson",
+      "kind": "source",
+      "revision": "32520135092970120a5ac165cf45f48e658c421d",
+      "url": "https://codeload.github.com/bblanchon/ArduinoJson/tar.gz/32520135092970120a5ac165cf45f48e658c421d",
+      "sha256": "9e48d9b1c690eed365e95a690c76f917af104eb74ffe3916568351dc78d45b2e"
+    },
+    {
+      "name": "micro_flac",
+      "kind": "source",
+      "revision": "d0cadb9ded5779d2de8f957530c77845c42770bd",
+      "url": "https://codeload.github.com/esphome-libs/micro-flac/tar.gz/d0cadb9ded5779d2de8f957530c77845c42770bd",
+      "sha256": "f1b8ce9f6efb9ea1109a82876eb058b429eb1592d5a5f93ef588c3ebc3f38623"
+    },
+    {
+      "name": "flac_ogg",
+      "kind": "source",
+      "revision": "ee95ec6f6b633789ec31e0e44877f6cc7fe7cf67",
+      "url": "https://codeload.github.com/esphome-libs/micro-ogg-demuxer/tar.gz/ee95ec6f6b633789ec31e0e44877f6cc7fe7cf67",
+      "sha256": "f207248a29c4b10307381c835c33ad9e8f3f77a7e0916b393c2d46e321128fc2"
+    },
+    {
+      "name": "micro_opus",
+      "kind": "source",
+      "revision": "3e9ce44c56ab8007261d68c511f0162599542aa2",
+      "url": "https://codeload.github.com/esphome-libs/micro-opus/tar.gz/3e9ce44c56ab8007261d68c511f0162599542aa2",
+      "sha256": "1b53ba028b0d4d434e7bcd14d3d46405f860f4555b959a76738c0a0f535f1906"
+    },
+    {
+      "name": "ixwebsocket",
+      "kind": "source",
+      "revision": "64fae7676bd8fe31f7cb4bcde7a6841892dad65e",
+      "url": "https://codeload.github.com/machinezone/IXWebSocket/tar.gz/64fae7676bd8fe31f7cb4bcde7a6841892dad65e",
+      "sha256": "af641277dd79c8f0970a31b84beec223d8c683eb8a671b0cce20bd8a8f750878"
+    },
+    {
+      "name": "noise_c",
+      "kind": "source",
+      "revision": "a1e08809a1b8f65cd91765ba7d68a6d00648ad61",
+      "url": "https://codeload.github.com/esphome-libs/noise-c/tar.gz/a1e08809a1b8f65cd91765ba7d68a6d00648ad61",
+      "sha256": "0bfe220508f412c3944a9fe1ed38b741940a5bbcb001cd751f79fb0ee6ec63a8"
+    },
+    {
+      "name": "ogg",
+      "kind": "source",
+      "revision": "865ad9d831e7dc76bb9c142607bae33fc75648e7",
+      "url": "https://codeload.github.com/esphome-libs/micro-ogg-demuxer/tar.gz/865ad9d831e7dc76bb9c142607bae33fc75648e7",
+      "sha256": "bb81cc1b64d1d888e5d5c93d12d07629887d1a197ab699e196fc37698e9f47bd"
+    },
+    {
+      "name": "opus",
+      "kind": "source",
+      "revision": "22244de5a79bd1d6d623c32e72bf1954b56235be",
+      "url": "https://codeload.github.com/xiph/opus/tar.gz/22244de5a79bd1d6d623c32e72bf1954b56235be",
+      "sha256": "3267aa969b2b26542417f57819a5bc25d5079355300307dd2dddc7c704aed418"
+    },
+    {
+      "name": "cmake",
+      "kind": "tool",
+      "url": "https://github.com/Kitware/CMake/releases/download/v3.31.10/cmake-3.31.10-linux-aarch64.tar.gz",
+      "sha256": "a343c6294f770742904e6a6792e0956b5ff8212abfb63cac99237de2e210fa0f"
+    },
+    {
+      "name": "libasound2",
+      "kind": "deb",
+      "url": "https://deb.debian.org/debian/pool/main/a/alsa-lib/libasound2_1.2.8-1+b1_arm64.deb",
+      "sha256": "9fa889400fcee4b92c8f4a2fafbb7f2cd33444d9ec1665a71002ab67c06114bb",
+      "version": "1.2.8-1+b1"
+    },
+    {
+      "name": "libasound2-dev",
+      "kind": "deb",
+      "url": "https://deb.debian.org/debian/pool/main/a/alsa-lib/libasound2-dev_1.2.8-1+b1_arm64.deb",
+      "sha256": "263668e5ce831d3a8426bd342beba7e94925e893a4a5a285252b8f3ed6b3f5ee",
+      "version": "1.2.8-1+b1"
+    },
+    {
+      "name": "libavahi-client3",
+      "kind": "deb",
+      "url": "https://deb.debian.org/debian/pool/main/a/avahi/libavahi-client3_0.8-10+deb12u1_arm64.deb",
+      "sha256": "1bd0aa97b536ae39a90a44988b4fbb903352aa7c91d7cd914727b82f39ff0d81",
+      "version": "0.8-10+deb12u1"
+    },
+    {
+      "name": "libavahi-common3",
+      "kind": "deb",
+      "url": "https://deb.debian.org/debian/pool/main/a/avahi/libavahi-common3_0.8-10+deb12u1_arm64.deb",
+      "sha256": "f55666f45c6ccf6853fd444524ff2c255292cbb3c5b49d8aa0afffa3510a9d9f",
+      "version": "0.8-10+deb12u1"
+    },
+    {
+      "name": "libavahi-compat-libdnssd-dev",
+      "kind": "deb",
+      "url": "https://deb.debian.org/debian/pool/main/a/avahi/libavahi-compat-libdnssd-dev_0.8-10+deb12u1_arm64.deb",
+      "sha256": "114fe21c470afb686edc36d70ad443424728659e09a27cd49956bf86e7a3d532",
+      "version": "0.8-10+deb12u1"
+    },
+    {
+      "name": "libavahi-compat-libdnssd1",
+      "kind": "deb",
+      "url": "https://deb.debian.org/debian/pool/main/a/avahi/libavahi-compat-libdnssd1_0.8-10+deb12u1_arm64.deb",
+      "sha256": "d8a557c849cb896938d19ab6f3e09052e8aa8ebc18a6fe2e57a8d10ddb6b2841",
+      "version": "0.8-10+deb12u1"
+    },
+    {
+      "name": "libdbus-1-3",
+      "kind": "deb",
+      "url": "https://deb.debian.org/debian/pool/main/d/dbus/libdbus-1-3_1.14.10-1~deb12u1_arm64.deb",
+      "sha256": "2a423794f44ee756f70fda67c6e47b15afe3dd22cd69e51f5d14d2ec9538f806",
+      "version": "1.14.10-1~deb12u1"
+    },
+    {
+      "name": "patch",
+      "kind": "deb",
+      "url": "https://deb.debian.org/debian/pool/main/p/patch/patch_2.7.6-7_arm64.deb",
+      "sha256": "11e5e56f3cb4b306c9589bb37f9c701bf23bb37c410bac12e6a50d6461e71bd6",
+      "version": "2.7.6-7"
+    }
+  ],
+  "patches": [
+    {
+      "source": "cli",
+      "path": "patches/sendspin-cpp-cli-v1.0.1-pcp.1.patch",
+      "sha256": "cfee932e765c1482ecbc5172416166071a93800d0475e746f651334683bc99e3"
+    },
+    {
+      "source": "sdk",
+      "path": "patches/sendspin-cpp-v1.0.1-pcp.1.patch",
+      "sha256": "44181a95362f037c4db7fa69e440d9d0548680c7c459eaacfeaef7d422a889a8"
+    }
+  ],
+  "test_inputs": [
+    {
+      "name": "googletest",
+      "kind": "source",
+      "revision": "52eb8108c5bdec04579160ae17225d66034bd723",
+      "url": "https://codeload.github.com/google/googletest/tar.gz/52eb8108c5bdec04579160ae17225d66034bd723",
+      "sha256": "745c55415660044610f7fcd3af7a6420d5de16a7dbb9ebfe2e131275676232be"
+    }
+  ],
+  "runtime_extensions": [
+    {
+      "name": "avahi.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/avahi.tcz",
+      "sha256": "2372a19d26bc0dad6e239eb8acac08e27ff2f46308671c846da36efae36f9834",
+      "size": 106496,
+      "dependencies": [
+        "libavahi.tcz",
+        "nss-mdns.tcz",
+        "libdaemon.tcz"
+      ]
+    },
+    {
+      "name": "bzip2-lib.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/bzip2-lib.tcz",
+      "sha256": "edec87915831644b1c4a4a759990d2760da9210320b9fd794d1a5929125ae027",
+      "size": 28672,
+      "dependencies": []
+    },
+    {
+      "name": "ca-certificates.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/ca-certificates.tcz",
+      "sha256": "d511eba4ed50774b319417ea1c1ef2ed3c607dea237203b502b1d1b77f1fec25",
+      "size": 139264,
+      "dependencies": []
+    },
+    {
+      "name": "dbus.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/dbus.tcz",
+      "sha256": "ed8d7e3beacc2bc0056b5ed55560c9b276cc91e2bad4baed545a44a71711a71a",
+      "size": 274432,
+      "dependencies": [
+        "expat2.tcz",
+        "libX11.tcz"
+      ]
+    },
+    {
+      "name": "expat2.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/expat2.tcz",
+      "sha256": "832a5ebd0d393e85edc2a5ec5559d4379904c6eb9eff33cbc41dd60ca9a24f4c",
+      "size": 61440,
+      "dependencies": []
+    },
+    {
+      "name": "gcc_libs.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/gcc_libs.tcz",
+      "sha256": "63d67341688f668ddc8e0b23fb122318f57be0fd3332a92332d232717328df5f",
+      "size": 1605632,
+      "dependencies": []
+    },
+    {
+      "name": "glib2.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/glib2.tcz",
+      "sha256": "8bed2acb622a41c18c7ec62509e406e7e354c53d8c0f2abe4e4192208ac38612",
+      "size": 1617920,
+      "dependencies": [
+        "pcre2.tcz"
+      ]
+    },
+    {
+      "name": "libX11.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/libX11.tcz",
+      "sha256": "3ca1137bfbe4845d31a2f4d45a3e38e8fc333c6b32ed1e9ccd4b74b887ed04d9",
+      "size": 905216,
+      "dependencies": [
+        "libxcb.tcz"
+      ]
+    },
+    {
+      "name": "libXau.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/libXau.tcz",
+      "sha256": "d00e045bb9db95e7fe8367950ea6bec4760375b305e28293d9e4b29b78469d9d",
+      "size": 8192,
+      "dependencies": []
+    },
+    {
+      "name": "libXdmcp.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/libXdmcp.tcz",
+      "sha256": "e3175af544be7fe23f19be8aadf7244e05e131cc3e47033d29a4ccc03f13f6c0",
+      "size": 12288,
+      "dependencies": []
+    },
+    {
+      "name": "libavahi.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/libavahi.tcz",
+      "sha256": "c069a88e17f384b3519d83cdc4a69613a82a8e9a0be0f81650fe2e9dbd2fe1cd",
+      "size": 167936,
+      "dependencies": [
+        "dbus.tcz",
+        "gcc_libs.tcz",
+        "glib2.tcz"
+      ]
+    },
+    {
+      "name": "libdaemon.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/libdaemon.tcz",
+      "sha256": "8a4f069b6ac61581bd5e39791e4ed379e809d049902952cb248f5d68bc9f1e69",
+      "size": 12288,
+      "dependencies": []
+    },
+    {
+      "name": "libelf.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/libelf.tcz",
+      "sha256": "c1bba98bd2a5e67961f3135b6f48b512fee585b998f3c3d565cd382c1cdd6bcf",
+      "size": 36864,
+      "dependencies": []
+    },
+    {
+      "name": "libevent.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/libevent.tcz",
+      "sha256": "d784a4da820d0807f83e7e5cfe24bb47ff3d7e636a5b9602e1b017e958fb7234",
+      "size": 303104,
+      "dependencies": [
+        "openssl.tcz"
+      ]
+    },
+    {
+      "name": "libxcb.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/libxcb.tcz",
+      "sha256": "0f22847be0e91f10f4af17f3d3294db6de13c6d316b9a1a769ae0184ec57211a",
+      "size": 290816,
+      "dependencies": [
+        "libXau.tcz",
+        "libXdmcp.tcz"
+      ]
+    },
+    {
+      "name": "nss-mdns.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/nss-mdns.tcz",
+      "sha256": "b7e789e3e7f5781e9c935f853cfb7c6680d62789472ce896a6a55e8e7a30de31",
+      "size": 32768,
+      "dependencies": []
+    },
+    {
+      "name": "openssl.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/openssl.tcz",
+      "sha256": "e37cd08f85bdee02650e305dcf0a5e98ff714d45d436b205983ca30b678832bc",
+      "size": 3133440,
+      "dependencies": [
+        "ca-certificates.tcz"
+      ]
+    },
+    {
+      "name": "pcre2.tcz",
+      "url": "https://repo.picoreplayer.org/repo/16.x/aarch64/tcz/pcre2.tcz",
+      "sha256": "9c5b61dddb6607df13572697102d9bc360f84be7e8d84e91b3085977f05acbd2",
+      "size": 614400,
+      "dependencies": [
+        "bzip2-lib.tcz"
+      ]
+    }
+  ],
+  "runtime_roots": [
+    "libasound.tcz",
+    "avahi.tcz",
+    "libevent.tcz",
+    "libelf.tcz"
+  ],
+  "stock_runtime_extensions": {
+    "openssl.tcz": "e37cd08f85bdee02650e305dcf0a5e98ff714d45d436b205983ca30b678832bc",
+    "ca-certificates.tcz": "d511eba4ed50774b319417ea1c1ef2ed3c607dea237203b502b1d1b77f1fec25",
+    "libasound.tcz": "730cb6a57ddc5cb76fc9b8bb51260ed4d7fcc2b0421b0d1537afe74d70f8c9fa"
+  }
+}

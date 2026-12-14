@@ -50,7 +50,7 @@ class ReleaseProfile:
     sendspin_binary_name: str
     sendspin_cli_revision: str
     sendspin_library_revision: str
-    sendspin_go_version: str
+    sendspin_go_version: str | None
     sendspin_patch_path: str | None
     sendspin_patch_sha256: str | None
     sendspin_cli_patch_path: str | None
@@ -64,7 +64,17 @@ class ReleaseProfile:
     sendspin_cgo_cflags: str | None = None
     sendspin_cgo_ldflags: str | None = None
     artifact_version: str | None = None
+    image_builder_path: str = "scripts/build-image-clean-room.sh"
+    player_backend: str = "go"
+    runtime_binary_path: str = "usr/local/bin/sendspin-player"
+    config_filename: str = "player.yaml"
+    runtime_dependencies: tuple[str, ...] = ("pcp-libopus.tcz", "libasound.tcz")
+    additional_source_hashes: tuple[tuple[str, str], ...] = ()
     buildable_with_current_overlays: bool = False
+    update_bootstrap_abi: int = 0
+    update_public_key_path: str | None = None
+    # First SDK using this on-disk format. Only reuse after a bidirectional state test.
+    state_format_revision: str | None = None
     superseded_by: str | None = (
         "pcp-11.1.0-sendspin-0.1.1-pcp-equalizer-dropdown.5-diagnostics.1"
     )
@@ -320,9 +330,119 @@ RELEASES[_DIAGNOSTICS_PROFILE] = replace(
     superseded_by=None,
 )
 
+_ENCRYPTED_PROFILE = "pcp-11.1.0-sendspin-0.1.1-pcp-encrypted.1"
+RELEASES[_ENCRYPTED_PROFILE] = replace(
+    RELEASES[_DIAGNOSTICS_PROFILE],
+    name=_ENCRYPTED_PROFILE,
+    sendspin_version="v0.1.1-pcp-encrypted.1",
+    artifact_version="v0.1.1-pcp-encrypted.1",
+    sendspin_sha256="17d4da99f085c8d1f4f49b76434a1c1c2816123730a5c1304d86dce5d843587f",
+    sendspin_binary_sha256="3e2b9784c9013526b199e3c6b6adbe7bb8fac3e5f2539aafc31892ca51b1235f",
+    sendspin_library_revision="b5e0ae56d9a3944ae930a16ddf3ee54d7e198593",
+    sendspin_patch_path="patches/sendspin-go-spec-v2-pcp-encrypted.1.patch",
+    sendspin_patch_sha256="bde041808f418da42eb820a41673049967725ff95beec56fb463dc4f3d518b0d",
+    sendspin_cli_patch_path="patches/sendspin-go-cli-v0.1.1-pcp-encrypted.1.patch",
+    sendspin_cli_patch_sha256="c6d767e49dcab79c6ddf01925a2638c466c4d9e3ff25119182955e2183005b14",
+    sendspin_builder_path="scripts/build-sendspin-player-encrypted.sh",
+    sendspin_builder_sha256="daa5b25cb958247919e545446436f47b4249d7ac123fd74cce1c62baa6f12ec4",
+    sendspin_builder_image="golang@sha256:ea341baa9bd5ba6784f6d7161ace70544349a6242d54d34a0fbfd2c4d51c9d58",
+    sendspin_go_archive_sha256=None,  # Go is embedded in the pinned builder image.
+    image_builder_path="scripts/build-image-clean-room-encrypted.sh",
+)
+RELEASES[_DIAGNOSTICS_PROFILE] = replace(
+    RELEASES[_DIAGNOSTICS_PROFILE],
+    buildable_with_current_overlays=False,
+    superseded_by=_ENCRYPTED_PROFILE,
+)
+
+_CPP_PROFILE = "pcp-11.1.0-sendspin-cpp-cli-pcp.1"
+RELEASES[_CPP_PROFILE] = replace(
+    RELEASES["pcp-11.1.0-sendspin-0.1.1"],
+    name=_CPP_PROFILE,
+    sendspin_version="v0.3.0-pcp.1",
+    artifact_version="cpp-cli-v0.3.0-pcp.1",
+    sendspin_url=None,
+    sendspin_sha256="f9e3abfcf41ed4ec957fe27ee20244aab94330de6465ba2e4d60bc38cded3711",
+    sendspin_binary_name="sendspin-cli-linux-arm64",
+    sendspin_binary_sha256="2f0538c1e476cd4855557295d79cdabd5aad63d485f343c858dbf46309af4a23",
+    sendspin_cli_revision="05f99441f6a1255a1becf3cf4ab65eead11d63d8",
+    sendspin_library_revision="1d9ef34a97e5422ce634b162910e60001d213ced",
+    sendspin_go_version=None,
+    sendspin_patch_path="patches/sendspin-cpp-pcp.1.patch",
+    sendspin_patch_sha256="ad7bbd7807b5e9c8bb94126639f0501fedb64403a3a22a36c5042d865d82a495",
+    sendspin_cli_patch_path="patches/sendspin-cpp-cli-pcp.1.patch",
+    sendspin_cli_patch_sha256="cf37542d4337e1e736240280dd7b09d2461c766d6330e14c60e8f337575d0037",
+    sendspin_builder_path="scripts/build-sendspin-player-cpp.sh",
+    sendspin_builder_sha256="58f07abca4ad358cb6b74eeeddf121e4f2780faec3ae02e37d846b3427d77af1",
+    sendspin_builder_image="golang@sha256:ea341baa9bd5ba6784f6d7161ace70544349a6242d54d34a0fbfd2c4d51c9d58",
+    image_builder_path="scripts/build-image-clean-room-cpp.sh",
+    player_backend="cpp",
+    runtime_binary_path="usr/local/bin/sendspin-cli",
+    config_filename="sendspin-cli.conf",
+    runtime_dependencies=("libasound.tcz", "avahi.tcz", "libevent.tcz", "libelf.tcz"),
+    additional_source_hashes=(
+        ("pcp_sendspin/cpp_builder.py", "7a498c052088fe73cdf947e11f88ed32ade1a7de2c81e6fd5fd8cd7176bb6ca6"),
+        ("pcp_sendspin/cpp_inputs.json", "8bcf8f832672ea21f8222df449471dba14ba695e96dd0df82134cc8a90c35339"),
+    ),
+    buildable_with_current_overlays=True,
+    superseded_by=None,
+)
+RELEASES[_ENCRYPTED_PROFILE] = replace(
+    RELEASES[_ENCRYPTED_PROFILE], buildable_with_current_overlays=False, superseded_by=_CPP_PROFILE,
+)
+
+_WEB_UPDATES_PROFILE = "pcp-11.1.0-sendspin-cpp-cli-web-updates.1"
+RELEASES[_WEB_UPDATES_PROFILE] = replace(
+    RELEASES[_CPP_PROFILE], name=_WEB_UPDATES_PROFILE,
+    artifact_version="cpp-cli-v0.3.0-pcp.1-web-updates.1",
+    image_builder_path="scripts/build-image-clean-room-web-updates.sh",
+    update_bootstrap_abi=1, update_public_key_path="config/update-public-key.pem",
+)
+RELEASES[_CPP_PROFILE] = replace(
+    RELEASES[_CPP_PROFILE], buildable_with_current_overlays=False, superseded_by=_WEB_UPDATES_PROFILE,
+)
+
+_CPP_101_PROFILE = "pcp-11.1.0-sendspin-cpp-cli-web-updates.2"
+RELEASES[_CPP_101_PROFILE] = replace(
+    RELEASES[_WEB_UPDATES_PROFILE],
+    name=_CPP_101_PROFILE,
+    sendspin_version="v1.0.1-pcp.1",
+    artifact_version="cpp-cli-v1.0.1-pcp.1-web-updates.2",
+    sendspin_sha256="f92aeb5c2db4c585c7494b4ed2cecb17c729c598ffeae66355c361b8de111daf",
+    sendspin_binary_sha256="6cb953dd2102a64851a2b056ebf3bb6ca8ad5df3090ef3c51b4b3341a777b00f",
+    sendspin_cli_revision="ee76f35f851a468e9eae01f22354a38a98d85129",
+    sendspin_library_revision="a10289a838a0c3e777efdd73b8ad19506b8f2bc9",
+    state_format_revision=RELEASES[_WEB_UPDATES_PROFILE].sendspin_library_revision,
+    sendspin_patch_path="patches/sendspin-cpp-v1.0.1-pcp.1.patch",
+    sendspin_patch_sha256="44181a95362f037c4db7fa69e440d9d0548680c7c459eaacfeaef7d422a889a8",
+    sendspin_cli_patch_path="patches/sendspin-cpp-cli-v1.0.1-pcp.1.patch",
+    sendspin_cli_patch_sha256="cfee932e765c1482ecbc5172416166071a93800d0475e746f651334683bc99e3",
+    additional_source_hashes=(
+        ("pcp_sendspin/cpp_builder.py", "c2b88e6679391128196dc0f01d980e4e11749640345b2accd76615aa26fb450d"),
+        ("pcp_sendspin/cpp_inputs.json", "398a62df1d205633269622756be372953654c3517a7d1a2c17a0fda69e757e36"),
+    ),
+)
+RELEASES[_WEB_UPDATES_PROFILE] = replace(
+    RELEASES[_WEB_UPDATES_PROFILE], buildable_with_current_overlays=False, superseded_by=_CPP_101_PROFILE,
+)
+
+_ONLINE_UPDATES_PROFILE = "pcp-11.1.0-sendspin-cpp-cli-web-updates.3"
+RELEASES[_ONLINE_UPDATES_PROFILE] = replace(
+    RELEASES[_CPP_101_PROFILE], name=_ONLINE_UPDATES_PROFILE,
+    artifact_version="cpp-cli-v1.0.1-pcp.1-web-updates.3",
+    additional_source_hashes=(
+        ("pcp_sendspin/cpp_builder.py", "4c27a4383b31b9c95685383942cd2891e13fad2561c3627ef5877c05b3bd9886"),
+        ("pcp_sendspin/cpp_inputs.json", "398a62df1d205633269622756be372953654c3517a7d1a2c17a0fda69e757e36"),
+    ),
+)
+RELEASES[_CPP_101_PROFILE] = replace(
+    RELEASES[_CPP_101_PROFILE], buildable_with_current_overlays=False, superseded_by=_ONLINE_UPDATES_PROFILE,
+)
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_OVERLAY = PROJECT_ROOT / "overlay/runtime"
 WWW_OVERLAY = PROJECT_ROOT / "overlay/www"
+BOOTSTRAP_OVERLAY = PROJECT_ROOT / "overlay/bootstrap"
 CUSTOM_EXTENSIONS = ("pcp-sendspin.tcz", "pcp-sendspin-www.tcz")
 
 
@@ -379,8 +499,13 @@ def rebuild_source_paths(
         "overlay/runtime",
         "overlay/www",
         "scripts/build.sh",
-        "scripts/build-image-clean-room.sh",
+        profile.image_builder_path,
     ]
+    relative_inputs.extend(path for path, _digest in profile.additional_source_hashes)
+    if profile.update_bootstrap_abi:
+        relative_inputs.extend(("overlay/bootstrap", "pcp_sendspin/bootstrap.py",
+                                "pcp_sendspin/update_format.py", "pcp_sendspin/update_bundle.py",
+                                "scripts/create-update-signing-key.sh", profile.update_public_key_path))
     for optional in (
         profile.sendspin_builder_path,
         profile.sendspin_patch_path,
@@ -521,6 +646,9 @@ def project_input_provenance(
         "runtime_overlay_tree_sha256": sha256_tree(root / "overlay/runtime"),
         "www_overlay_tree_sha256": sha256_tree(root / "overlay/www"),
     }
+    if profile.update_bootstrap_abi:
+        inputs["bootstrap_overlay_tree_sha256"] = sha256_tree(root / "overlay/bootstrap")
+        inputs["update_public_key_sha256"] = sha256_file(root / profile.update_public_key_path)
     if profile.sendspin_builder_path is not None:
         inputs["sendspin_builder_sha256"] = sha256_file(
             root / profile.sendspin_builder_path
@@ -555,7 +683,9 @@ def verify_release_patch_provenance(profile: ReleaseProfile) -> None:
             profile.sendspin_cli_patch_sha256,
         ),
     )
-    for label, relative_path, expected_hash in patch_records:
+    for label, relative_path, expected_hash in (*patch_records, *(
+        ("player build input", path, digest) for path, digest in profile.additional_source_hashes
+    )):
         if (relative_path is None) != (expected_hash is None):
             raise BuildError(f"{label} path and SHA-256 must either both be set or both be absent")
         if relative_path is None:
@@ -699,6 +829,7 @@ def image_toolchain_provenance() -> dict[str, object]:
         "e2fsck": ("-V",),
         "mksquashfs": ("-version",),
         "unsquashfs": ("-version",),
+        "openssl": ("version",),
     }
     for command, arguments in version_arguments.items():
         executable_name = shutil.which(command)
@@ -757,6 +888,61 @@ def obtain_artifact(
         raise BuildError(f"{label} not found: {artifact}")
     verify_sha256(artifact, expected_hash, label)
     return artifact
+
+
+def runtime_input_lock(profile: ReleaseProfile) -> dict:
+    if profile.player_backend != "cpp":
+        return {}
+    verify_release_patch_provenance(profile)
+    return json.loads((PROJECT_ROOT / "pcp_sendspin/cpp_inputs.json").read_text())
+
+
+def obtain_runtime_extensions(profile: ReleaseProfile, cache_dir: Path) -> dict[str, Path]:
+    lock = runtime_input_lock(profile)
+    artifacts = {}
+    for row in lock.get("runtime_extensions", []):
+        if row["name"] in lock["stock_runtime_extensions"]:
+            continue
+        artifact = cache_dir / row["name"]
+        if not artifact.exists():
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            temporary = artifact.with_suffix(".download")
+            try:
+                run(["curl", "--fail", "--location", "--silent", "--show-error", "--max-time", "120",
+                     "--output", str(temporary), row["url"]], capture=True)
+                verify_sha256(temporary, row["sha256"], row["name"])
+                temporary.replace(artifact)
+            finally:
+                temporary.unlink(missing_ok=True)
+        verify_sha256(artifact, row["sha256"], row["name"])
+        artifacts[row["name"]] = artifact
+    return artifacts
+
+
+def stage_runtime_extensions(profile: ReleaseProfile, filesystem: Path, work: Path,
+                             artifacts: dict[str, Path]) -> dict[str, Path]:
+    lock = runtime_input_lock(profile)
+    replacements = {}
+    generated = work / "runtime-extensions"
+    generated.mkdir()
+    for name, digest in lock.get("stock_runtime_extensions", {}).items():
+        stock = generated / name
+        debugfs_dump(filesystem, "/tce/optional/" + name, stock)
+        verify_sha256(stock, digest, "stock " + name)
+    for row in lock.get("runtime_extensions", []):
+        name = row["name"]
+        if name not in artifacts:
+            continue
+        artifact = artifacts[name]
+        verify_sha256(artifact, row["sha256"], name)
+        replacements["/tce/optional/" + name] = artifact
+        dependency = generated / (name + ".dep")
+        dependency.write_text("".join(item + "\n" for item in row["dependencies"]))
+        checksum = generated / (name + ".md5.txt")
+        checksum.write_text(f"{md5_file(artifact)}  {name}\n")
+        replacements["/tce/optional/" + dependency.name] = dependency
+        replacements["/tce/optional/" + checksum.name] = checksum
+    return replacements
 
 
 def build_profile_sendspin(
@@ -921,6 +1107,32 @@ def normalize_ext4_timestamps(filesystem: Path, remote_paths: list[str], work: P
     )
 
 
+def install_update_layout(filesystem: Path, tree: Path) -> dict[str, object]:
+    """Inject generated directories, regular files and links without root/mounts."""
+    files, links, directories = {}, {}, []
+    environment = {**os.environ, "E2FSPROGS_FAKE_TIME": "1"}
+    for path in sorted(tree.rglob("*"), key=lambda item: item.relative_to(tree).as_posix()):
+        remote = "/" + path.relative_to(tree).as_posix()
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            debugfs_mkdir(filesystem, remote)
+            directories.append(remote)
+        elif stat.S_ISLNK(mode):
+            target = os.readlink(path)
+            run(["debugfs", "-w", "-R", f"symlink {debugfs_quote(remote)} {debugfs_quote(target)}",
+                 str(filesystem)], capture=True, env=environment)
+            links[remote] = target
+        elif stat.S_ISREG(mode):
+            debugfs_replace(filesystem, remote, path)
+            files[remote] = path
+        else:
+            raise BuildError("Unsupported update layout member")
+        for field, value in (("mode", f"0{mode & 0xffff:o}"), ("uid", "0"), ("gid", "0")):
+            run(["debugfs", "-w", "-R", f"set_inode_field {debugfs_quote(remote)} {field} {value}",
+                 str(filesystem)], capture=True, env=environment)
+    return {"files": files, "links": links, "directories": directories}
+
+
 def extract_sendspin_binary(archive_path: Path, profile: ReleaseProfile, destination: Path) -> None:
     with tarfile.open(archive_path, "r:gz") as archive:
         members = [member for member in archive.getmembers() if member.isfile()]
@@ -947,6 +1159,18 @@ def extract_sendspin_binary(archive_path: Path, profile: ReleaseProfile, destina
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_bytes(payload)
     destination.chmod(0o755)
+
+
+def stamp_runtime_version(runtime_tree: Path, profile: ReleaseProfile) -> Path:
+    """Stamp the artifact version into the runtime tree for the web status panel."""
+
+    version_dir = runtime_tree / "usr/local/share/pcp-sendspin"
+    version_dir.mkdir(parents=True, exist_ok=True)
+    version_file = version_dir / "version"
+    version_file.write_text(f"{profile.sendspin_version if profile.update_bootstrap_abi else profile.artifact_version or profile.sendspin_version}\n")
+    if profile.update_bootstrap_abi:
+        (version_dir / "release").write_text(f"{profile.artifact_version}\n")
+    return version_file
 
 
 def build_squashfs(tree: Path, output: Path) -> None:
@@ -1014,17 +1238,17 @@ def create_default_config(config_tool: Path, state_dir: Path) -> Path:
     )
     if result.returncode != 0:
         raise BuildError(f"failed to generate default Sendspin config: {result.stderr}")
-    return state_dir / "player.yaml"
+    return state_dir / "sendspin-cli.conf"
 
 
-def prepare_www_overlay(
+def prepare_shared_web_overlay(
     stock_functions: Path,
     stock_diagnostics: Path,
     destination: Path,
 ) -> None:
-    """Stage web replacements for installation after parallel TCZ linking."""
+    """Stage fixed shared-web replacements for the post-link bootstrap hook."""
 
-    shutil.copytree(WWW_OVERLAY, destination, symlinks=True)
+    shutil.copytree(BOOTSTRAP_OVERLAY, destination, symlinks=True)
     staged_root = destination / "usr/local/share/pcp-sendspin"
     staged_root.mkdir(parents=True, exist_ok=True)
 
@@ -1046,6 +1270,15 @@ def prepare_www_overlay(
         raise BuildError("diagnostics log viewer is missing or not executable")
 
 
+def require_update_credential(signing_key: Path | None, signature: Path | None) -> None:
+    if (signing_key is None) == (signature is None):
+        raise BuildError("Image assembly requires exactly one of --signing-key or --signature")
+    if signing_key is not None and not signing_key.is_file():
+        raise BuildError("--signing-key requires an existing Ed25519 private key")
+    if signature is not None and (not signature.is_file() or signature.stat().st_size != 64):
+        raise BuildError("--signature requires a raw 64-byte Ed25519 signature file")
+
+
 def build_image(
     profile: ReleaseProfile,
     image_archive: Path,
@@ -1053,10 +1286,25 @@ def build_image(
     output_dir: Path,
     *,
     keep_uncompressed: bool = False,
+    runtime_cache_dir: Path | None = None,
+    signing_key: Path | None = None,
+    signature: Path | None = None,
 ) -> dict[str, object]:
-    require_commands(("debugfs", "e2fsck", "mksquashfs", "unsquashfs"))
+    if not profile.buildable_with_current_overlays or not profile.update_bootstrap_abi:
+        raise BuildError("Use the matching archived source bundle for this historical profile")
+    require_update_credential(signing_key, signature)
+    from .bootstrap import bootstrap_archive, compatibility_record, prepare_bootstrap, stage_factory
+    from .update_bundle import write_update_bundle
+
+    public_key = PROJECT_ROOT / profile.update_public_key_path
+    require_commands(("debugfs", "e2fsck", "mksquashfs", "unsquashfs", "openssl"))
+    if (output_dir / (image_output_base(profile) + ".img.xz")).exists():
+        raise BuildError("Output image already exists; choose a new output directory")
     initial_project_inputs = project_input_provenance(profile)
     initial_toolchain = image_toolchain_provenance()
+    runtime_artifacts = obtain_runtime_extensions(
+        profile, runtime_cache_dir or PROJECT_ROOT / "build/cache/cpp-runtime-16",
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     build_root = output_dir.parent / "work"
     build_root.mkdir(parents=True, exist_ok=True)
@@ -1087,6 +1335,8 @@ def build_image(
 
         onboot_source = onboot_path.read_text()
         patched_onboot = patch_onboot(onboot_source, profile.stock_web_extension)
+        if "openssl.tcz" not in patched_onboot.splitlines():
+            patched_onboot += "openssl.tcz\n"
         patched_onboot_path = work / "generated/onboot.lst"
         patched_onboot_path.parent.mkdir(parents=True, exist_ok=True)
         patched_onboot_path.write_text(patched_onboot)
@@ -1101,8 +1351,9 @@ def build_image(
 
         runtime_tree = work / "runtime-tree"
         shutil.copytree(RUNTIME_OVERLAY, runtime_tree, symlinks=True)
-        sendspin_binary = runtime_tree / "usr/local/bin/sendspin-player"
+        sendspin_binary = runtime_tree / profile.runtime_binary_path
         extract_sendspin_binary(sendspin_archive, profile, sendspin_binary)
+        stamp_runtime_version(runtime_tree, profile)
         runtime_tcz = work / "generated/pcp-sendspin.tcz"
         build_squashfs(runtime_tree, runtime_tcz)
 
@@ -1115,40 +1366,47 @@ def build_image(
         if not stock_diagnostics.is_file():
             raise BuildError("stock web extension does not contain diag_logs.cgi")
         www_tree = work / "www-tree"
-        prepare_www_overlay(stock_functions, stock_diagnostics, www_tree)
+        shutil.copytree(WWW_OVERLAY, www_tree, symlinks=True)
         www_tcz = work / "generated/pcp-sendspin-www.tcz"
         build_squashfs(www_tree, www_tcz)
 
         generated = work / "generated"
         runtime_dep = generated / "pcp-sendspin.tcz.dep"
-        runtime_dep.write_text("pcp-libopus.tcz\nlibasound.tcz\n")
-        runtime_md5 = generated / "pcp-sendspin.tcz.md5.txt"
-        runtime_md5.write_text(f"{md5_file(runtime_tcz)}  pcp-sendspin.tcz\n")
-        www_md5 = generated / "pcp-sendspin-www.tcz.md5.txt"
-        www_md5.write_text(f"{md5_file(www_tcz)}  pcp-sendspin-www.tcz\n")
+        runtime_dep.write_text("".join(name + "\n" for name in profile.runtime_dependencies))
+        compatibility = compatibility_record(profile, runtime_input_lock(profile))
+        update_bundle = generated / (image_output_base(profile) + ".pcpsu")
+        update_record = write_update_bundle(runtime_tcz, www_tcz, update_bundle,
+                                            profile.artifact_version, compatibility, signing_key, public_key,
+                                            signature=signature)
+        layout = work / "update-layout"
+        generation = stage_factory(update_bundle, public_key, compatibility, layout)
+        bootstrap_tree = work / "bootstrap-tree"
+        prepare_bootstrap(stock_functions, stock_diagnostics, bootstrap_tree, compatibility, generation, public_key)
+        bootstrap_gz = layout / "tce/pcp-sendspin-bootstrap.gz"
+        bootstrap_gz.write_bytes(bootstrap_archive(bootstrap_tree))
         default_state = generated / "sendspin-state"
         default_config = create_default_config(
             runtime_tree / "usr/local/bin/pcp-sendspin-config", default_state
         )
 
         print("Injecting Sendspin extensions and persistent configuration...")
-        debugfs_mkdir(filesystem, "/tce/sendspin")
+        injected = install_update_layout(filesystem, layout)
         replacements = {
             "/tce/onboot.lst": patched_onboot_path,
             "/tce/mydata.tgz": patched_mydata,
-            "/tce/optional/pcp-sendspin.tcz": runtime_tcz,
             "/tce/optional/pcp-sendspin.tcz.dep": runtime_dep,
-            "/tce/optional/pcp-sendspin.tcz.md5.txt": runtime_md5,
-            "/tce/optional/pcp-sendspin-www.tcz": www_tcz,
-            "/tce/optional/pcp-sendspin-www.tcz.md5.txt": www_md5,
-            "/tce/sendspin/player.yaml": default_config,
+            f"/tce/sendspin/{profile.config_filename}": default_config,
         }
+        replacements.update(stage_runtime_extensions(profile, filesystem, work, runtime_artifacts))
         for remote, local in replacements.items():
             debugfs_replace(filesystem, remote, local)
+        replacements.update(injected["files"])
         normalize_ext4_timestamps(
             filesystem,
             [
                 *replacements,
+                *injected["links"],
+                *injected["directories"],
                 "/tce",
                 "/tce/optional",
                 "/tce/sendspin",
@@ -1203,6 +1461,15 @@ def build_image(
             debugfs_dump(verify_filesystem, remote, dumped)
             if sha256_file(dumped) != sha256_file(expected):
                 raise BuildError(f"final image verification hash mismatch: {remote}")
+        exported = work / "verify-layout"
+        exported.mkdir()
+        run(["debugfs", "-R", f"rdump /tce/sendspin {debugfs_quote(exported)}", str(verify_filesystem)], capture=True)
+        pointer = exported / "sendspin/updates/boot-selected"
+        if not pointer.is_symlink() or os.readlink(pointer) != "releases/" + generation:
+            raise BuildError("Final image boot pointer differs from the factory generation")
+        for name, expected in (("pcp-sendspin.tcz", runtime_tcz), ("pcp-sendspin-www.tcz", www_tcz)):
+            if sha256_file(pointer / name) != sha256_file(expected):
+                raise BuildError("Final image selected payload mismatch")
 
         image_hash = sha256_file(generated_image)
         final_xz = output_dir / f"{output_base}.img.xz"
@@ -1225,12 +1492,16 @@ def build_image(
         source_bundle_hash = sha256_file(staged_source_bundle)
         if source_bundle_hash != initial_project_inputs["rebuild_source_sha256"]:
             raise BuildError("rebuild source bundle differs from frozen project inputs")
+        staged_update = publication / update_bundle.name
+        shutil.copyfile(update_bundle, staged_update)
+        update_hash = sha256_file(staged_update)
 
         manifest: dict[str, object] = {
             "schema_version": 2,
             "profile": asdict(profile),
             "project_inputs": initial_project_inputs,
             "image_toolchain": initial_toolchain,
+            "player_build_inputs": runtime_input_lock(profile),
             "inputs": {
                 "image_archive": {
                     "name": image_archive.name,
@@ -1247,6 +1518,14 @@ def build_image(
                 "pcp-sendspin.tcz": sha256_file(runtime_tcz),
                 "pcp-sendspin-www.tcz": sha256_file(www_tcz),
             },
+            "updater": {
+                "bootstrap_abi": profile.update_bootstrap_abi,
+                "bootstrap_sha256": sha256_file(bootstrap_gz),
+                "factory_generation": generation,
+                "compatibility": compatibility,
+                "public_key_sha256": sha256_file(public_key),
+                "signed_manifest": update_record["manifest"],
+            },
             "output": {
                 "image_name": generated_image.name,
                 "image_sha256": image_hash,
@@ -1254,6 +1533,8 @@ def build_image(
                 "compressed_sha256": xz_hash,
                 "rebuild_source_name": source_bundle_path.name,
                 "rebuild_source_sha256": source_bundle_hash,
+                "update_bundle_name": staged_update.name,
+                "update_bundle_sha256": update_hash,
             },
             "hardware_validation": "required",
         }
@@ -1266,6 +1547,7 @@ def build_image(
             f"{xz_hash}  {final_xz.name}\n"
             f"{sha256_file(staged_manifest)}  {manifest_path.name}\n"
             f"{source_bundle_hash}  {source_bundle_path.name}\n"
+            f"{update_hash}  {staged_update.name}\n"
         )
         # Remove stale metadata first: an interrupted publication can never leave a
         # checksum file that falsely authenticates a mixed old/new artifact set.
@@ -1275,6 +1557,7 @@ def build_image(
         staged_xz.replace(final_xz)
         staged_manifest.replace(manifest_path)
         staged_source_bundle.replace(source_bundle_path)
+        staged_update.replace(output_dir / staged_update.name)
         staged_sums.replace(sums_path)
         if keep_uncompressed:
             staged_image = publication / generated_image.name
@@ -1290,13 +1573,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--profile",
         choices=sorted(RELEASES),
-        default=_DIAGNOSTICS_PROFILE,
+        default=_ONLINE_UPDATES_PROFILE,
     )
     parser.add_argument("--image", type=Path, help="Local official piCorePlayer .img.xz")
     parser.add_argument("--sendspin", type=Path, help="Local official Sendspin ARM64 tarball")
     parser.add_argument("--cache-dir", type=Path, default=PROJECT_ROOT / "build/cache")
     parser.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "build/out")
     parser.add_argument("--keep-uncompressed", action="store_true")
+    credential = parser.add_mutually_exclusive_group()
+    credential.add_argument("--signing-key", type=Path, help="Existing Ed25519 private key for local signing")
+    credential.add_argument("--signature", type=Path, help="Raw 64-byte Ed25519 signature over the reviewed manifest")
+    parser.add_argument("--download-runtime", action="store_true", help="Cache pinned C++ runtime extensions and exit")
     return parser
 
 
@@ -1311,6 +1598,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"{successor}"
             )
         verify_release_patch_provenance(profile)
+        if args.download_runtime:
+            obtain_runtime_extensions(profile, args.cache_dir / "cpp-runtime-16")
+            return 0
+        require_update_credential(args.signing_key, args.signature)
         image_archive = obtain_artifact(
             args.image,
             profile.image_url,
@@ -1336,8 +1627,11 @@ def main(argv: list[str] | None = None) -> int:
             sendspin_archive,
             args.output_dir,
             keep_uncompressed=args.keep_uncompressed,
+            runtime_cache_dir=args.cache_dir / "cpp-runtime-16",
+            signing_key=args.signing_key,
+            signature=args.signature,
         )
-    except (BuildError, OSError, lzma.LZMAError, tarfile.TarError) as error:
+    except (BuildError, ValueError, OSError, lzma.LZMAError, tarfile.TarError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     output = manifest["output"]

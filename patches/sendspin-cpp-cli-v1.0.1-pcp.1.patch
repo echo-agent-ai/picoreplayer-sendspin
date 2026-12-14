@@ -1,0 +1,620 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -412,7 +412,7 @@
+ target_link_libraries(sendspin-cli-core PUBLIC sendspin)
+ target_compile_options(sendspin-cli-core PRIVATE ${SENDSPIN_CLI_WARNING_FLAGS})
+ target_compile_definitions(sendspin-cli-core PUBLIC
+-    SENDSPIN_CLI_VERSION="${PROJECT_VERSION}"
++    SENDSPIN_CLI_VERSION="${PROJECT_VERSION}-pcp.1+ee76f35f"
+     SENDSPIN_CLI_LIB_TAG="${SENDSPIN_GIT_TAG}"
+ )
+ 
+--- a/src/audio_sink.h
++++ b/src/audio_sink.h
+@@ -47,8 +47,8 @@
+     static SinkCapabilities permissive();
+ };
+ 
+-/// Gain until a server sets one; full, since a server may never send a volume.
+-inline constexpr uint8_t DEFAULT_SINK_VOLUME = 100;
++/// Safe gain until a saved state or server command supplies a value.
++inline constexpr uint8_t DEFAULT_SINK_VOLUME = 0;
+ 
+ /// Where a sink's current gain came from, for `status`.
+ enum class VolumeSource {
+--- a/src/cli.cpp
++++ b/src/cli.cpp
+@@ -64,6 +64,11 @@
+     OPT_PORT,
+     OPT_BUFFER_MS,
+     OPT_OUTPUT_DELAY,
++    OPT_MAX_SAMPLE_RATE,
++    OPT_MAX_BIT_DEPTH,
++    OPT_PREFERRED_CODEC,
++    OPT_CHECK_CONFIG,
++    OPT_OFFLINE_ACTION,
+     OPT_NO_MDNS,
+     OPT_MDNS_NAME,
+     OPT_CONTROL_SOCKET,
+@@ -109,6 +114,9 @@
+         {Opt::Port, "port", "--port"},
+         {Opt::BufferMs, "buffer-ms", "--buffer-ms"},
+         {Opt::OutputDelay, "output-delay", "--output-delay"},
++        {Opt::MaxSampleRate, "max-sample-rate", "--max-sample-rate"},
++        {Opt::MaxBitDepth, "max-bit-depth", "--max-bit-depth"},
++        {Opt::PreferredCodec, "preferred-codec", "--preferred-codec"},
+         // The pre-rc1 spelling; after the entry above, so diagnostics use the new one.
+         {Opt::OutputDelay, "static-delay", "--output-delay"},
+         {Opt::NoMdns, "no-mdns", "--no-mdns"},
+@@ -435,6 +443,25 @@
+                 return false;
+             }
+             break;
++        case Opt::MaxSampleRate:
++        case Opt::MaxBitDepth: {
++            const unsigned long maximum = option.opt == Opt::MaxSampleRate ? 768000UL : 64UL;
++            if (!is_all_digits(value) || std::strtoul(value.c_str(), nullptr, 10) > maximum) {
++                error = std::string(option.flag) + " expects 0-" + std::to_string(maximum);
++                return false;
++            }
++            const auto parsed = std::strtoul(value.c_str(), nullptr, 10);
++            if (option.opt == Opt::MaxSampleRate) out.max_sample_rate = static_cast<uint32_t>(parsed);
++            else out.max_bit_depth = static_cast<uint8_t>(parsed);
++            break;
++        }
++        case Opt::PreferredCodec:
++            if (value != "auto" && value != "flac" && value != "pcm" && value != "opus") {
++                error = "--preferred-codec expects auto, flac, pcm or opus";
++                return false;
++            }
++            out.preferred_codec = value;
++            break;
+         case Opt::AllowUnpaired:
+             if (!parse_bool(value, out.allow_unpaired)) {
+                 error = "invalid --allow-unpaired '" + value + "' -- expected true or false";
+@@ -644,6 +671,11 @@
+         {"port", required_argument, nullptr, OPT_PORT},
+         {"buffer-ms", required_argument, nullptr, OPT_BUFFER_MS},
+         {"output-delay", required_argument, nullptr, OPT_OUTPUT_DELAY},
++        {"max-sample-rate", required_argument, nullptr, OPT_MAX_SAMPLE_RATE},
++        {"max-bit-depth", required_argument, nullptr, OPT_MAX_BIT_DEPTH},
++        {"preferred-codec", required_argument, nullptr, OPT_PREFERRED_CODEC},
++        {"check-config", no_argument, nullptr, OPT_CHECK_CONFIG},
++        {"offline-action", required_argument, nullptr, OPT_OFFLINE_ACTION},
+         {"static-delay", required_argument, nullptr, OPT_OUTPUT_DELAY},
+         {"no-mdns", no_argument, nullptr, OPT_NO_MDNS},
+         {"mdns-name", required_argument, nullptr, OPT_MDNS_NAME},
+@@ -836,6 +868,23 @@
+             case OPT_INPUT:
+                 apply(Opt::Input, optarg);
+                 break;
++            case OPT_MAX_SAMPLE_RATE:
++                apply(Opt::MaxSampleRate, optarg);
++                break;
++            case OPT_MAX_BIT_DEPTH:
++                apply(Opt::MaxBitDepth, optarg);
++                break;
++            case OPT_PREFERRED_CODEC:
++                apply(Opt::PreferredCodec, optarg);
++                break;
++            case OPT_CHECK_CONFIG:
++                out.check_config = true;
++                break;
++            case OPT_OFFLINE_ACTION:
++                out.offline_action = optarg;
++                if (out.offline_action != "status" && out.offline_action != "token" &&
++                    out.offline_action != "reset") fail("--offline-action expects status, token or reset");
++                break;
+             case ':':
+                 fail("option '" + offending_option(flag_argv, optind) + "' needs a value");
+                 break;
+@@ -970,6 +1019,11 @@
+         }
+     }
+ 
++    if (!out.offline_action.empty() &&
++        (out.state_dir.empty() || out.check_config || !out.subcommand.empty() || out.list_devices)) {
++        fail("--offline-action requires --state-dir and cannot combine with another action");
++    }
++
+     if (!error.empty()) {
+         std::fprintf(err, "error: %s\n", error.c_str());
+         return false;
+@@ -1061,7 +1115,12 @@
+     std::fprintf(out, "  no server connection, 5 the server does not offer that command,\n");
+     std::fprintf(out, "  6 the exchange broke down.\n\n");
+     std::fprintf(out, "Options:\n");
+-    std::fprintf(out, "  Every option below except -l, -z, --config, --help and --version can\n");
++    std::fprintf(out, "  --check-config validates configuration without opening devices or state.\n");
++    std::fprintf(out, "  --offline-action status|token|reset uses --state-dir without playback.\n");
++    std::fprintf(out, "  --max-sample-rate <Hz>, --max-bit-depth <bits>: hard caps; 0 is automatic.\n");
++    std::fprintf(out, "  --preferred-codec auto|flac|pcm|opus: order within the capped formats.\n");
++    std::fprintf(out, "  An explicit --output-delay overrides remembered hardware latency.\n");
++    std::fprintf(out, "  Options below except -l, -z, --config, --help and --version can\n");
+     std::fprintf(out, "  also be set in a config file, one 'key = value' per line, where the\n");
+     std::fprintf(out, "  key is the long flag name without its dashes ('buffer-ms = 150').\n");
+     std::fprintf(out, "  '#' starts a comment at the start of a line. The command line wins.\n");
+--- a/src/cli.h
++++ b/src/cli.h
+@@ -70,6 +70,9 @@
+     Port,            ///< --port
+     BufferMs,        ///< --buffer-ms
+     OutputDelay,     ///< --output-delay
++    MaxSampleRate,
++    MaxBitDepth,
++    PreferredCodec,
+     NoMdns,          ///< --no-mdns
+     MdnsName,        ///< --mdns-name
+     ControlSocket,   ///< --control-socket
+@@ -116,9 +119,15 @@
+     uint32_t buffer_ms{DEFAULT_BUFFER_MS};
+ 
+     /// --output-delay <ms>: hardware latency after the audio port, 0 to MAX_OUTPUT_DELAY_MS.
+-    /// A first-run default: a persisted delay wins.
++    /// An explicit value overrides remembered delay on this run.
+     uint16_t output_delay_ms{0};
+ 
++    uint32_t max_sample_rate{0};
++    uint8_t max_bit_depth{0};
++    std::string preferred_codec{"auto"};
++    bool check_config{false};
++    std::string offline_action;
++
+     /// --allow-unpaired: let a server play without pairing first.
+     bool allow_unpaired{false};
+ 
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -44,6 +44,8 @@
+ #include <sendspin/player_role.h>
+ #include <sendspin/source_role.h>
+ #include <sendspin/types.h>
++#include <sys/stat.h>
++#include <cerrno>
+ 
+ // For sigaction(), which <csignal> is not required to declare.
+ #include <signal.h>
+@@ -70,6 +72,60 @@
+ using namespace sendspin_cli;  // NOLINT(google-build-using-namespace) -- this is the app itself
+ using sendspin::LogLevel;
+ 
++class StateLock {
++public:
++    ~StateLock() { if (fd_ >= 0) release_lock(fd_); }
++    bool acquire(const std::string& path) {
++        const auto slash = path.find_last_of('/');
++        if (slash != std::string::npos && ::mkdir(path.substr(0, slash).c_str(), 0700) != 0 &&
++            errno != EEXIST) return false;
++        std::string error;
++        return lock_file(path + ".lock", "player state", 0600, fd_, error) == PidFileStatus::Ok;
++    }
++private:
++    int fd_{-1};
++};
++
++int offline_action(const Options& opts) {
++    sendspin::SendspinClient::set_log_level(LogLevel::NONE);
++    StateStore store(state_store_path(opts.state_dir));
++    StateLock lock;
++    if (opts.offline_action != "status" && !lock.acquire(store.path())) {
++        std::fprintf(stderr, "error: state is busy or cannot be locked; stop the player first\n");
++        return 1;
++    }
++    size_t malformed = 0;
++    const auto loaded = store.load(malformed);
++    CliPersistenceProvider persistence(store);
++    sendspin::SendspinClient client(sendspin::SendspinClientConfig{});
++    client.set_persistence_provider(&persistence);
++    const bool initialized = client.prepare_local_identity(opts.offline_action == "token");
++    if (opts.offline_action == "status") {
++        std::printf("client_id=%s\npaired=%s\nrequire_pairing=%s\nstate=%s\n",
++                    initialized ? client.client_id().c_str() : "uninitialized",
++                    store.has_pairing_record() ? "true" : "false",
++                    opts.allow_unpaired ? "false" : "true",
++                    loaded == StateLoadResult::Corrupt ? "invalid" : initialized ? "ready" : "absent");
++        return 0;
++    }
++    if (!initialized || persistence.failed) {
++        std::fprintf(stderr, "error: no durable device identity is available\n");
++        return 1;
++    }
++    if (opts.offline_action == "reset") {
++        if (!client.reset_local_pairings() || persistence.failed) {
++            std::fprintf(stderr, "error: pairing reset could not be persisted\n");
++            return 1;
++        }
++        std::puts("Pairing records reset; device identity retained.");
++        return 0;
++    }
++    const auto token = client.client_pairing_token();
++    if (!token.has_value()) return 1;
++    std::printf("%.*s\n", static_cast<int>(token->size()), token->data());
++    return 0;
++}
++
+ /// Sleep between client.loop() calls; bounds main-loop reaction time only.
+ constexpr int LOOP_INTERVAL_MS = 10;
+ /// Smallest --buffer-ms whose keep-alive silence outlasts a few LOOP_INTERVAL_MS ticks.
+@@ -384,7 +440,7 @@
+             return encode_control_reply(ControlStatus::Ok, "", "");
+         }
+ 
+-        // Handled locally: the listener applies, publishes and persists the level.
++        // The listener persists the level before applying and publishing it.
+         if (request.command == ControlCommand::PlayerVolume ||
+             request.command == ControlCommand::PlayerMute) {
+             const bool applied =
+@@ -393,6 +449,10 @@
+                           request.volume.value_or(DEFAULT_SINK_VOLUME))
+                     : this->player_listener_.set_local_muted(request.flag.value_or(false));
+             if (!applied) {
++                if (this->player_listener_.volume_source() != VolumeSource::Fixed) {
++                    return encode_control_reply(ControlStatus::Failed,
++                                                "Volume/mute state could not be saved", "");
++                }
+                 return encode_control_reply(ControlStatus::Usage,
+                                             "--fixed-volume pins this player's volume at 100", "");
+             }
+@@ -606,11 +666,24 @@
+         print_version(stdout);
+         return 0;
+     }
++    if (opts.check_config) {
++        DeviceSpec device;
++        std::string error;
++        auto formats = supported_formats(SinkCapabilities::permissive());
++        if (!resolve_device_spec(opts.device, device, error) ||
++            !constrain_formats(formats, opts.max_sample_rate, opts.max_bit_depth, opts.preferred_codec) ||
++            !pin_preferred_formats(formats, opts.audio_formats).empty()) {
++            std::fprintf(stderr, "error: invalid output or unsupported format limits: %s\n", error.c_str());
++            return 1;
++        }
++        return 0;
++    }
+     if (opts.list_devices) {
+         print_audio_devices(stdout);
+         print_capture_devices(stdout);
+         return 0;
+     }
++    if (!opts.offline_action.empty()) return offline_action(opts);
+ 
+     // First: a subcommand run must not open a device, pidfile, server or mDNS.
+     if (!opts.subcommand.empty()) {
+@@ -773,6 +846,11 @@
+     // Loaded before the client, since its values must be in place before anything is published.
+     // The XDG default may not exist yet on a fresh system; an explicit --state-dir must.
+     StateStore state_store(state_store_path(opts.state_dir), opts.state_dir.empty());
++    StateLock state_lock;
++    if (!state_store.path().empty() && !state_lock.acquire(state_store.path())) {
++        log_fatal(LOG_TAG, "State is busy or cannot be locked");
++        return 1;
++    }
+     if (state_store.path().empty()) {
+         log_line(
+             LogLevel::WARN, LOG_TAG,
+@@ -794,7 +872,7 @@
+                 break;
+         }
+     }
+-    CliPersistenceProvider persistence(state_store);
++    CliPersistenceProvider persistence(state_store, opts.was_given(Opt::OutputDelay));
+ 
+     sendspin::SendspinClientConfig config;
+     config.name = opts.name;
+@@ -833,6 +911,10 @@
+     }
+ 
+     std::vector<sendspin::AudioSupportedFormatObject> formats = advertised_formats(*sink);
++    if (!constrain_formats(formats, opts.max_sample_rate, opts.max_bit_depth, opts.preferred_codec)) {
++        log_fatal(LOG_TAG_AUDIO, "Output device has no formats within the configured caps");
++        return 1;
++    }
+     // Pins reorder the advertised list; a pin it does not carry stops the run.
+     if (!opts.audio_formats.empty()) {
+         const std::vector<sendspin::AudioSupportedFormatObject> missing =
+@@ -856,7 +938,7 @@
+     player_config.fixed_delay_us = 0;
+     // extra_startup_silence_ms stays at the library default until measured on hardware.
+ 
+-    // A first-run default: a persisted delay wins. Set before add_player() loads it.
++    // An explicit delay masks the remembered blob in the persistence provider.
+     player_config.initial_output_delay_ms = opts.output_delay_ms;
+     sendspin::PlayerRole& player = client.add_player(std::move(player_config));
+     // Also what makes the stored delay apply: non-adjustable delays are ignored.
+@@ -915,9 +997,9 @@
+     // Seed the sink before connecting, so the role reports what the sink applies.
+     const std::optional<uint8_t> remembered_volume = state_store.volume();
+     const std::optional<bool> remembered_muted = state_store.muted();
+-    const bool remembered = remembered_volume.has_value() || remembered_muted.has_value();
+-    uint8_t volume = remembered_volume.value_or(DEFAULT_SINK_VOLUME);
+-    bool muted = remembered_muted.value_or(false);
++    const bool remembered = remembered_volume.has_value() && remembered_muted.has_value();
++    uint8_t volume = remembered ? *remembered_volume : DEFAULT_SINK_VOLUME;
++    bool muted = remembered && *remembered_muted;
+     if (opts.fixed_volume) {
+         if (remembered) {
+             const std::string what =
+@@ -934,7 +1016,7 @@
+                      "Volume is fixed at full output; the server cannot set it");
+         }
+         player_listener.fix_volume();
+-        volume = DEFAULT_SINK_VOLUME;
++        volume = 100;
+         muted = false;
+     } else {
+         bool seeded_from_mixer = false;
+@@ -965,7 +1047,10 @@
+             player_listener.restore_volume(volume, muted);
+             log_line(LogLevel::INFO, LOG_TAG_PLAYER, "Restored volume %u%s from %s",
+                      static_cast<unsigned>(volume), muted ? " (muted)" : "",
+-                     state_store.path().c_str());
++                         state_store.path().c_str());
++        } else if (!seeded_from_mixer) {
++            sink->set_volume(volume);
++            sink->set_muted(muted);
+         }
+     }
+     player.update_volume(volume);
+@@ -1013,19 +1098,7 @@
+             mdns_backend_name().c_str());
+ 
+     if (!state_store.has_pairing_record()) {
+-        const auto token = client.client_pairing_token();
+-        // The logfile is world-readable, so the token only goes to the terminal or journal.
+-        // Add-on logs are readable from the UI; the endpoint makes copying the token unnecessary.
+-        if (!opts.logfile.empty() || pairing_endpoint) {
+-            log_line(LogLevel::INFO, LOG_TAG,
+-                     "No server is paired yet -- run 'sendspin-cli pair-token' for the token to "
+-                     "paste into a server");
+-        } else if (token.has_value()) {
+-            log_line(LogLevel::INFO, LOG_TAG,
+-                     "No server is paired yet. Pairing token, to paste into a server (keep it "
+-                     "private -- 'sendspin-cli pair-token' prints it again): %.*s",
+-                     static_cast<int>(token->size()), token->data());
+-        }
++        log_line(LogLevel::INFO, LOG_TAG, "No server is paired yet -- use 'sendspin-cli pair-token'");
+     }
+ 
+     // The first client.loop() tick starts the listener after mDNS registration.
+--- a/src/pairing_listener.cpp
++++ b/src/pairing_listener.cpp
+@@ -135,9 +135,7 @@
+                                       sendspin::SendspinPairingCodeFormat /*format*/) {
+     this->code_ = std::string(code);
+     this->attempt_prompted_ = true;
+-    log_line(LogLevel::INFO, LOG_TAG,
+-             "*** Pairing code: %.*s *** -- type it into the server to pair",
+-             static_cast<int>(code.size()), code.data());
++    log_line(LogLevel::INFO, LOG_TAG, "Pairing code available through the private control socket");
+ }
+ 
+ void PairingListener::on_clear_pairing_code() {
+--- a/src/persistence_provider.cpp
++++ b/src/persistence_provider.cpp
+@@ -13,6 +13,7 @@
+ // limitations under the License.
+ 
+ #include "persistence_provider.h"
++#include <sendspin/persistence_keys.h>
+ 
+ #include <algorithm>
+ #include <string>
+@@ -22,6 +23,7 @@
+ 
+ std::optional<size_t> CliPersistenceProvider::read_blob(std::string_view key,
+                                                         std::span<uint8_t> out) {
++    if (configured_delay_ && key == sendspin::persistence_keys::OUTPUT_DELAY) return std::nullopt;
+     const std::optional<std::vector<uint8_t>> stored = this->store_.blob(std::string(key));
+     if (!stored.has_value() || stored->size() > out.size()) {
+         return std::nullopt;
+@@ -31,7 +33,9 @@
+ }
+ 
+ bool CliPersistenceProvider::write_blob(std::string_view key, std::span<const uint8_t> data) {
+-    return this->store_.set_blob(std::string(key), data.data(), data.size());
++    const bool saved = this->store_.set_blob(std::string(key), data.data(), data.size());
++    if (!saved) failed = true;
++    return saved;
+ }
+ 
+ }  // namespace sendspin_cli
+--- a/src/persistence_provider.h
++++ b/src/persistence_provider.h
+@@ -31,13 +31,16 @@
+ class CliPersistenceProvider final : public sendspin::SendspinPersistenceProvider {
+ public:
+     /// `store` must outlive this provider, which must in turn outlive the client.
+-    explicit CliPersistenceProvider(StateStore& store) : store_(store) {}
++    explicit CliPersistenceProvider(StateStore& store, bool configured_delay = false)
++        : store_(store), configured_delay_(configured_delay) {}
++    bool failed{false};
+ 
+     std::optional<size_t> read_blob(std::string_view key, std::span<uint8_t> out) override;
+     bool write_blob(std::string_view key, std::span<const uint8_t> data) override;
+ 
+ private:
+     StateStore& store_;
++    bool configured_delay_;
+ };
+ 
+ }  // namespace sendspin_cli
+--- a/src/player_listener.cpp
++++ b/src/player_listener.cpp
+@@ -252,25 +252,17 @@
+     }
+ }
+ 
+-void PlayerListener::on_volume_changed(uint8_t volume) {
+-    // A command that slips through while fixed must not reach the sink or the state file.
+-    if (this->volume_source_ == VolumeSource::Fixed) {
+-        return;
++bool PlayerListener::accept_volume_and_mute(uint8_t volume, bool muted) {
++    if (!this->persist_volume(volume, muted)) {
++        return false;
+     }
++    if (muted) this->sink_.set_muted(true);
+     this->sink_.set_volume(volume);
+     this->applied_volume_ = volume;
+-    this->volume_source_ = VolumeSource::Server;
+-    this->persist_volume();
+-}
+-
+-void PlayerListener::on_mute_changed(bool muted) {
+-    if (this->volume_source_ == VolumeSource::Fixed) {
+-        return;
+-    }
+     this->sink_.set_muted(muted);
+     this->applied_muted_ = muted;
+     this->volume_source_ = VolumeSource::Server;
+-    this->persist_volume();
++    return true;
+ }
+ 
+ void PlayerListener::on_output_delay_changed(uint16_t delay_ms) {
+@@ -293,9 +285,9 @@
+ }
+ 
+ void PlayerListener::fix_volume() {
+-    this->sink_.set_volume(DEFAULT_SINK_VOLUME);
++    this->sink_.set_volume(100);
+     this->sink_.set_muted(false);
+-    this->applied_volume_ = DEFAULT_SINK_VOLUME;
++    this->applied_volume_ = 100;
+     this->applied_muted_ = false;
+     this->volume_source_ = VolumeSource::Fixed;
+ }
+@@ -311,11 +303,11 @@
+     // Through the role, not the sink, which already applied it: this sends client/state.
+     this->player_.update_volume(volume);
+     this->player_.update_muted(muted);
+-    this->persist_volume();
++    this->persist_volume(volume, muted);
+ }
+ 
+ bool PlayerListener::set_local_volume(uint8_t volume) {
+-    if (this->volume_source_ == VolumeSource::Fixed) {
++    if (!this->persist_volume(volume, this->applied_muted_)) {
+         return false;
+     }
+     this->sink_.set_volume(volume);
+@@ -323,27 +315,29 @@
+     this->volume_source_ = VolumeSource::Local;
+     // Through the role so client/state is sent; the sink was told directly above.
+     this->player_.update_volume(volume);
+-    this->persist_volume();
+     return true;
+ }
+ 
+ bool PlayerListener::set_local_muted(bool muted) {
+-    if (this->volume_source_ == VolumeSource::Fixed) {
++    if (!this->persist_volume(this->applied_volume_, muted)) {
+         return false;
+     }
+     this->sink_.set_muted(muted);
+     this->applied_muted_ = muted;
+     this->volume_source_ = VolumeSource::Local;
+     this->player_.update_muted(muted);
+-    this->persist_volume();
+     return true;
+ }
+ 
+-void PlayerListener::persist_volume() const {
+-    if (this->store_ == nullptr) {
+-        return;
++bool PlayerListener::persist_volume(uint8_t volume, bool muted) const {
++    if (this->volume_source_ == VolumeSource::Fixed || volume > 100) {
++        return false;
++    }
++    if (this->store_ && !this->store_->set_volume_and_muted(volume, muted)) {
++        cli_log(LogLevel::ERROR, "Volume/mute state could not be saved");
++        return false;
+     }
+-    this->store_->set_volume_and_muted(this->applied_volume_, this->applied_muted_);
++    return true;
+ }
+ 
+ }  // namespace sendspin_cli
+--- a/src/player_listener.h
++++ b/src/player_listener.h
+@@ -49,8 +49,7 @@
+                            uint32_t timeout_ms) override;
+     void on_stream_start() override;
+     void on_stream_end() override;
+-    void on_volume_changed(uint8_t volume) override;
+-    void on_mute_changed(bool muted) override;
++    bool accept_volume_and_mute(uint8_t volume, bool muted) override;
+ 
+     /// Logs a server-set output delay; the library already applies and persists it.
+     void on_output_delay_changed(uint16_t delay_ms) override;
+@@ -90,8 +89,7 @@
+     /// Records and publishes a level the sink applied itself, e.g. a mixer knob. Main loop only.
+     void on_sink_volume_changed(uint8_t volume, bool muted);
+ 
+-    /// Applies a level asked for on this player, publishes it, and persists it. Main loop only.
+-    /// @return false under --fixed-volume, changing nothing.
++    /// Returns false without applying the level if fixed or persistence fails.
+     bool set_local_volume(uint8_t volume);
+     bool set_local_muted(bool muted);
+ 
+@@ -106,9 +104,7 @@
+     }
+ 
+ private:
+-    /// Writes the applied pair to the store, if any, reporting nothing.
+-    void persist_volume() const;
+-
++    bool persist_volume(uint8_t volume, bool muted) const;
+     sendspin::PlayerRole& player_;
+     AudioSink& sink_;
+     StateStore* store_;
+--- a/src/state_store.cpp
++++ b/src/state_store.cpp
+@@ -365,7 +365,11 @@
+         std::remove(temporary.c_str());
+         return false;
+     }
+-    return true;
++    const int parent = ::open(directory.empty() ? "." : directory.c_str(), O_RDONLY | O_DIRECTORY);
++    if (parent < 0) return false;
++    const bool durable = ::fsync(parent) == 0;
++    ::close(parent);
++    return durable;
+ }
+ 
+ }  // namespace sendspin_cli
+--- a/src/supported_formats.cpp
++++ b/src/supported_formats.cpp
+@@ -326,6 +326,20 @@
+     return formats;
+ }
+ 
++bool constrain_formats(std::vector<AudioSupportedFormatObject>& formats,
++                       uint32_t max_rate, uint8_t max_depth, const std::string& preferred_codec) {
++    std::erase_if(formats, [=](const auto& format) {
++        return (max_rate != 0 && format.sample_rate > max_rate) ||
++               (max_depth != 0 && format.bit_depth > max_depth);
++    });
++    if (preferred_codec != "auto") {
++        std::stable_partition(formats.begin(), formats.end(), [&](const auto& format) {
++            return preferred_codec == spec_codec_name(format.codec);
++        });
++    }
++    return !formats.empty();
++}
++
+ std::string describe_formats(const std::vector<AudioSupportedFormatObject>& formats) {
+     if (formats.empty()) {
+         return "(nothing)";
+--- a/src/supported_formats.h
++++ b/src/supported_formats.h
+@@ -30,6 +30,10 @@
+ /// depth. Empty when `caps` has an empty axis.
+ std::vector<sendspin::AudioSupportedFormatObject> supported_formats(const SinkCapabilities& caps);
+ 
++/// Filters hard maxima (zero means automatic) and orders the preferred codec first.
++bool constrain_formats(std::vector<sendspin::AudioSupportedFormatObject>& formats,
++                       uint32_t max_rate, uint8_t max_depth, const std::string& preferred_codec);
++
+ /// Parses one --audio-format spec, `codec:rate:depth:channels`, e.g. `flac:48000:24:2`.
+ /// @param error Set to the reason, without the flag's name.
+ bool parse_format_spec(const std::string& spec, sendspin::AudioSupportedFormatObject& out,
